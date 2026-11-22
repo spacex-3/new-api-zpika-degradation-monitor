@@ -5,6 +5,7 @@ An independent degradation-monitoring service for new-api deployments. It schedu
 ## Features
 
 - Standard five-field cron schedules in the Asia/Shanghai time zone
+- Detection schedules can combine rules separated by semicolons; defaults run every two hours on weekdays and every four hours on weekends, from 08:00 to 20:00 Beijing time
 - Per-target model selection with discovery through the configured upstream API key
 - Up to three attempts for failed checks
 - Encrypted storage for upstream URLs, API keys, and Bark endpoints

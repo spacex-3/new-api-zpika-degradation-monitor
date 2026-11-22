@@ -137,7 +137,7 @@
           <div class="panel-heading split-heading">
             <div>
               <h2>检测分组</h2>
-              <p>公开页按此顺序固定显示分组列；默认鹈鹕骑行，工作日北京时间 08:00 至 20:00 每 120 分钟执行一次。</p>
+              <p>公开页按此顺序固定显示分组列；默认鹈鹕骑行，北京时间 08:00 至 20:00，工作日每 2 小时、周末每 4 小时执行一次。</p>
             </div>
             <button id="new-target" class="button primary" type="button">新增分组</button>
           </div>
@@ -208,7 +208,8 @@
           </label>
           <label class="field">
             <span>Cron 表达式</span>
-            <input id="target-cron" value="0 8-20/2 * * 1-5" placeholder="0 8-20/2 * * 1-5" required />
+            <input id="target-cron" value="0 8-20/2 * * 1-5; 0 8-20/4 * * 0,6" placeholder="0 8-20/2 * * 1-5; 0 8-20/4 * * 0,6" required />
+            <small>每条规则使用标准 5 段 Cron；可用分号组合工作日和周末计划，按北京时间执行。</small>
           </label>
           <label class="field">
             <span>保留最近次数</span>

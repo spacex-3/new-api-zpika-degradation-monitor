@@ -268,7 +268,7 @@ function openTarget(target = null) {
   setModelOptions([], target?.model || 'gpt-6-astra')
   document.querySelector('#target-effort').value = target?.reasoning_effort || 'low'
   document.querySelector('#target-tier').value = target?.service_tier || ''
-  document.querySelector('#target-cron').value = target?.cron_expression || '0 8-20/2 * * 1-5'
+  document.querySelector('#target-cron').value = target?.cron_expression || '0 8-20/2 * * 1-5; 0 8-20/4 * * 0,6'
   document.querySelector('#target-retain').value = target?.retain_count || 6
   document.querySelector('#target-enabled').checked = target?.enabled ?? true
   document.querySelector('#target-public-visible').checked = target?.public_visible ?? true

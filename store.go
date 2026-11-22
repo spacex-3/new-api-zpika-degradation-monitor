@@ -291,6 +291,39 @@ func appendHistory(history []HistoryEntry, entry HistoryEntry) []HistoryEntry {
 
 var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 
+const defaultDetectionCron = "0 8-20/2 * * 1-5; 0 8-20/4 * * 0,6"
+
+// Multiple standard cron rules form one schedule. A shared execution time is
+// returned once, so overlapping rules never create duplicate detections.
+type cronUnion []cron.Schedule
+
+func (s cronUnion) Next(after time.Time) time.Time {
+	var next time.Time
+	for _, schedule := range s {
+		candidate := schedule.Next(after)
+		if !candidate.IsZero() && (next.IsZero() || candidate.Before(next)) {
+			next = candidate
+		}
+	}
+	return next
+}
+
+func parseCronSchedule(expression string) (cron.Schedule, error) {
+	parts := strings.Split(expression, ";")
+	if len(parts) > 7 {
+		return nil, errors.New("Cron 规则不能超过 7 条")
+	}
+	var schedules cronUnion
+	for _, part := range parts {
+		schedule, err := cronParser.Parse(strings.TrimSpace(part))
+		if err != nil {
+			return nil, err
+		}
+		schedules = append(schedules, schedule)
+	}
+	return schedules, nil
+}
+
 func legacyCronExpression(minutes int) string {
 	if minutes <= 0 {
 		minutes = 120
@@ -312,10 +345,15 @@ func normalizeCronExpression(expression string, legacyMinutes int) (string, erro
 	if expression == "" {
 		expression = legacyCronExpression(legacyMinutes)
 	}
-	if len(strings.Fields(expression)) != 5 {
-		return "", errors.New("Cron 表达式必须使用标准 5 段格式")
+	parts := strings.Split(expression, ";")
+	for i, part := range parts {
+		parts[i] = strings.TrimSpace(part)
+		if len(strings.Fields(part)) != 5 {
+			return "", errors.New("每条 Cron 必须使用标准 5 段格式，多条规则用分号分隔")
+		}
 	}
-	schedule, err := cronParser.Parse(expression)
+	expression = strings.Join(parts, "; ")
+	schedule, err := parseCronSchedule(expression)
 	if err != nil {
 		return "", errors.New("Cron 表达式无效")
 	}
@@ -332,7 +370,7 @@ func normalizeCronExpression(expression string, legacyMinutes int) (string, erro
 }
 
 func nextCronRun(expression string, after time.Time) (time.Time, error) {
-	schedule, err := cronParser.Parse(expression)
+	schedule, err := parseCronSchedule(expression)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -345,7 +383,7 @@ func nextCronRun(expression string, after time.Time) (time.Time, error) {
 }
 
 func cronIntervalHint(expression string) int {
-	schedule, err := cronParser.Parse(expression)
+	schedule, err := parseCronSchedule(expression)
 	if err != nil {
 		return 120
 	}

@@ -269,6 +269,57 @@ func TestCronScheduleUsesShanghaiWallClock(t *testing.T) {
 	}
 }
 
+func TestDetectionWeekdayWeekendSchedule(t *testing.T) {
+	for _, tc := range []struct{ after, want string }{
+		{"2026-11-20T07:59:00+08:00", "2026-11-20T08:00:00+08:00"},
+		{"2026-11-20T08:00:00+08:00", "2026-11-20T10:00:00+08:00"},
+		{"2026-11-20T20:00:00+08:00", "2026-11-21T08:00:00+08:00"},
+		{"2026-11-21T08:00:00+08:00", "2026-11-21T12:00:00+08:00"},
+		{"2026-11-21T12:00:00+08:00", "2026-11-21T16:00:00+08:00"},
+		{"2026-11-21T16:00:00+08:00", "2026-11-21T20:00:00+08:00"},
+		{"2026-11-21T20:00:00+08:00", "2026-11-22T08:00:00+08:00"},
+		{"2026-11-22T08:00:00+08:00", "2026-11-22T12:00:00+08:00"},
+		{"2026-11-22T20:00:00+08:00", "2026-11-23T08:00:00+08:00"},
+		{"2026-11-23T08:00:00+08:00", "2026-11-23T10:00:00+08:00"},
+	} {
+		after, _ := time.Parse(time.RFC3339, tc.after)
+		want, _ := time.Parse(time.RFC3339, tc.want)
+		next, err := nextCronRun(defaultDetectionCron, after)
+		if err != nil || !next.Equal(want) {
+			t.Fatalf("after %s: got %s, want %s (%v)", tc.after, next, want, err)
+		}
+	}
+	normalized, err := normalizeCronExpression(" 0 8-20/2 * * 1-5 ;0 8-20/4 * * 0,6 ", 0)
+	if err != nil || normalized != defaultDetectionCron {
+		t.Fatal("combined rule normalization failed", err)
+	}
+	for _, invalid := range []string{"0 8 * * *;", ";0 8 * * *", "0 8 * * *; invalid", "0 8 * * *;*/5 * * * *", strings.Repeat("0 8 * * *;", 7) + "0 8 * * *"} {
+		if _, err := normalizeCronExpression(invalid, 0); err == nil {
+			t.Fatalf("accepted invalid combined rule: %s", invalid)
+		}
+	}
+	after, _ := time.Parse(time.RFC3339, "2026-11-21T08:00:00+08:00")
+	next, err := nextCronRun("0 8,12,16,20 * * *; 0 8,12,16,20 * * 0,6", after)
+	if err != nil || !next.Equal(after.Add(4*time.Hour)) {
+		t.Fatal("overlapping rules generated duplicate execution")
+	}
+	store := testStore(t)
+	target, err := store.AddTarget(TargetInput{Name: "Combined cron", Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "low", CronExpression: defaultDetectionCron, RetainCount: 6, APIKey: "test-key", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleNext(target.ID, after); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewStore(store.dataDir, store.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.state.Targets[0].CronExpression != defaultDetectionCron || !reopened.state.Targets[0].NextRunAt.Equal(after.Add(4*time.Hour)) {
+		t.Fatal("combined schedule lost across restart")
+	}
+}
+
 func TestTargetsAcceptUpstreamModelSelection(t *testing.T) {
 	input, err := normalizeTargetInput(TargetInput{
 		Name: "Sol Group", Benchmark: "pelican", Model: "gpt-6.1-sol",
