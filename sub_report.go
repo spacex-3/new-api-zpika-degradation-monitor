@@ -170,22 +170,51 @@ func (r *Runner) scheduleSubReport(ctx context.Context) {
 func (r *Runner) subReportMessage(ctx context.Context, config SubReportSettings) (string, string) {
 	location := time.FixedZone("Asia/Shanghai", 8*3600)
 	header := "北京时间 " + time.Now().In(location).Format("2006-01-02 15:04")
-	names := []string{"team", "降智", "free"}
+	names := []string{"team", "降智", "free", "0刀team"}
 	var groups []subGroup
 	credentials, err := r.store.RemediationConfig()
 	client := r.remediationClient(credentials)
+	stage := "读取管理配置"
 	if err == nil {
 		if credentials.SubURL == "" || credentials.SubEmail == "" || credentials.SubPassword == "" {
 			err = errors.New("sub2api 管理凭据尚未配置")
 		} else {
-			err = client.login(ctx)
+			// Retry only transient failures while reading this report. Each attempt
+			// has its own deadline within the overall report budget; account writes
+			// and automatic remediation are unaffected.
+			for attempt := 1; attempt <= 3; attempt++ {
+				attemptCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				stage = "登录 sub2api"
+				err = client.login(attemptCtx)
+				if err == nil {
+					stage = "读取分组列表"
+					err = client.request(attemptCtx, true, http.MethodGet, "/api/v1/admin/groups/all", nil, &groups)
+				}
+				cancel()
+				if err == nil {
+					break
+				}
+				slog.Warn("sub2api report read failed", "stage", stage, "attempt", attempt, "error", err)
+				if ctx.Err() != nil {
+					break
+				}
+				switch err.Error() {
+				case "管理接口连接失败或超时", "管理接口返回 HTTP 429", "管理接口返回 HTTP 502", "管理接口返回 HTTP 503", "管理接口返回 HTTP 504":
+					continue
+				}
+				break
+			}
 		}
 	}
-	if err == nil {
-		err = client.request(ctx, true, http.MethodGet, "/api/v1/admin/groups/all", nil, &groups)
-	}
 	if err != nil {
-		return "⚠️ sub2api 状态读取失败", header + "\nteam分组：统计读取失败\n降智分组：统计读取失败\nfree分组：统计读取失败\n请在后台测试管理连接并检查凭据或接口。"
+		lines := []string{header}
+		for _, name := range names {
+			lines = append(lines, name+"分组：统计读取失败")
+		}
+		// Management errors are fixed local messages, never upstream bodies,
+		// URLs, passwords or access tokens.
+		lines = append(lines, "失败阶段："+stage, "原因："+err.Error(), "请在后台测试管理连接并检查凭据或接口。")
+		return "⚠️ sub2api 状态读取失败", strings.Join(lines, "\n")
 	}
 	var alerts, lines, lowGroups []string
 	for _, name := range names {
@@ -202,8 +231,9 @@ func (r *Runner) subReportMessage(ctx context.Context, config SubReportSettings)
 		}
 		stats, err := client.teamStats(ctx, matches[0])
 		if err != nil {
+			slog.Warn("sub2api report statistics failed", "group", name, "error", err)
 			alerts = append(alerts, "⚠️ "+name+" 分组统计读取失败")
-			lines = append(lines, name+"分组：统计读取失败")
+			lines = append(lines, name+"分组：统计读取失败（"+err.Error()+"）")
 			continue
 		}
 		lines = append(lines, stats.groupSummary(name))

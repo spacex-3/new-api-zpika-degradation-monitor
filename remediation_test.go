@@ -546,6 +546,9 @@ func TestSubReportMessagesAndDelivery(t *testing.T) {
 		{"ambiguous group", "ambiguous", 5, 1, true},
 		{"partial stats failure", "stats-fail", 5, 1, true},
 		{"login failure", "login-fail", 5, 1, true},
+		{"transient login failure recovers", "login-retry", 5, 1, false},
+		{"transient group failure recovers", "groups-retry", 5, 1, false},
+		{"persistent group failure", "groups-fail", 5, 1, true},
 		{"Bark failure", "bark-fail", 5, 1, false},
 		{"free spans multiple pages", "free-pages", 5, 1, false},
 		{"zero thresholds disable shortage warning", "zero-thresholds", 0, 0, false},
@@ -554,16 +557,27 @@ func TestSubReportMessagesAndDelivery(t *testing.T) {
 			store := testStore(t)
 			var delivered string
 			barkCalls := 0
+			loginCalls, groupCalls := 0, 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				switch req.URL.Path {
 				case "/api/v1/auth/login":
+					loginCalls++
 					if tc.mode == "login-fail" {
 						w.WriteHeader(401)
 						return
 					}
+					if tc.mode == "login-retry" && loginCalls == 1 {
+						w.WriteHeader(502)
+						return
+					}
 					writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]string{"access_token": "secret-session"}})
 				case "/api/v1/admin/groups/all":
-					groups := []subGroup{{15, "team", "openai"}, {18, "降智", "openai"}, {19, "free", "openai"}}
+					groupCalls++
+					if tc.mode == "groups-fail" || (tc.mode == "groups-retry" && groupCalls == 1) {
+						w.WriteHeader(503)
+						return
+					}
+					groups := []subGroup{{15, "team", "openai"}, {18, "降智", "openai"}, {19, "free", "openai"}, {21, "0刀team", "openai"}}
 					if tc.mode == "missing" {
 						groups = groups[:2]
 					}
@@ -592,6 +606,9 @@ func TestSubReportMessagesAndDelivery(t *testing.T) {
 						if tc.mode == "free-pages" {
 							count = 2
 						}
+					case "21":
+						id = 21
+						count = 3
 					default:
 						t.Error("unexpected group")
 					}
@@ -647,10 +664,25 @@ func TestSubReportMessagesAndDelivery(t *testing.T) {
 			if strings.Contains(delivered, "⚠️") != tc.warning {
 				t.Fatalf("incorrect warning title: %s", delivered)
 			}
-			for _, name := range []string{"team", "降智", "free"} {
+			for _, name := range []string{"team", "降智", "free", "0刀team"} {
 				if !strings.Contains(message, name+"分组：") {
 					t.Fatalf("missing %s stats", name)
 				}
+			}
+			if tc.mode == "login-fail" && (loginCalls != 1 || !strings.Contains(message, "失败阶段：登录 sub2api") || !strings.Contains(message, "HTTP 401")) {
+				t.Fatal("invalid credentials retried or safe login failure details missing")
+			}
+			if tc.mode == "login-retry" && loginCalls != 2 {
+				t.Fatal("transient login failure did not recover on second attempt")
+			}
+			if tc.mode == "groups-retry" && groupCalls != 2 {
+				t.Fatal("transient groups failure did not recover on second attempt")
+			}
+			if tc.mode == "groups-fail" && (groupCalls != 3 || !strings.Contains(message, "失败阶段：读取分组列表") || !strings.Contains(message, "HTTP 503")) {
+				t.Fatal("group retry limit or safe failure details incorrect")
+			}
+			if tc.mode != "login-fail" && tc.mode != "groups-fail" && tc.mode != "missing" && !strings.Contains(message, "0刀team分组：可用:3个账号，限流:0个账号，总量:3个账号") {
+				t.Fatal("0刀team statistics missing or incorrect")
 			}
 			if tc.mode == "ok" || tc.mode == "bark-fail" {
 				if strings.Contains(message, "team 可用仅") != (tc.team < 5) || strings.Contains(message, "降智 可用仅") != (tc.degraded < 1) {
