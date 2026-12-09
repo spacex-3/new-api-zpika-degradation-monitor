@@ -213,6 +213,11 @@ func NewStore(dataDir string, key []byte) (*Store, error) {
 			}
 		}
 	}
+	if store.normalizePublicHistory() {
+		if err := store.persistLocked(); err != nil {
+			return nil, err
+		}
+	}
 	return store, nil
 }
 
@@ -814,16 +819,28 @@ func (s *Store) PublicState(running map[string]bool) map[string]any {
 		if !target.Enabled || target.Hidden {
 			continue
 		}
+		interval, expression, next, last, isRunning := target.IntervalMinutes, target.CronExpression, target.NextRunAt, target.LastRunAt, running[target.ID]
+		if separatePublicSchedule(target.Name) {
+			interval, expression = 120, publicMonitorCron
+			next, _ = nextCronRun(expression, time.Now().UTC())
+			last = time.Time{}
+			for _, result := range s.state.Results {
+				if result.TargetID == target.ID && s.resultPublishedLocked(result) && result.StartedAt.After(last) {
+					last = result.StartedAt
+				}
+			}
+			isRunning = isRunning && publicMonitorSlot(target.LastRunAt)
+		}
 		targets = append(targets, map[string]any{
 			"id": target.ID, "name": target.Name, "benchmark": target.Benchmark,
-			"interval_minutes": target.IntervalMinutes, "next_run_at": target.NextRunAt,
-			"cron_expression": target.CronExpression,
-			"last_run_at":     target.LastRunAt, "running": running[target.ID],
+			"interval_minutes": interval, "next_run_at": next,
+			"cron_expression": expression,
+			"last_run_at":     last, "running": isRunning,
 		})
 	}
 	results := make([]Result, 0, len(s.state.Results))
 	for _, result := range s.state.Results {
-		if !s.targetPublicLocked(result.TargetID) {
+		if !s.targetPublicLocked(result.TargetID) || !s.resultPublishedLocked(result) {
 			continue
 		}
 		copyResult := publicResult(result)
@@ -833,7 +850,7 @@ func (s *Store) PublicState(running map[string]bool) map[string]any {
 	}
 	history := make([]HistoryEntry, 0, len(s.state.History))
 	for _, entry := range s.state.History {
-		if s.targetPublicLocked(entry.TargetID) {
+		if s.targetPublicLocked(entry.TargetID) && s.historyPublishedLocked(entry) {
 			history = append(history, entry)
 		}
 	}
@@ -856,7 +873,7 @@ func (s *Store) PublicResult(id string) (Result, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, result := range s.state.Results {
-		if result.ID == id && s.targetPublicLocked(result.TargetID) {
+		if result.ID == id && s.targetPublicLocked(result.TargetID) && s.resultPublishedLocked(result) {
 			return result, true
 		}
 	}
@@ -973,7 +990,9 @@ func (s *Store) AddResult(result Result, html string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state.History = appendHistory(s.state.History, historyEntry(result))
+	if s.resultPublishedLocked(result) {
+		s.state.History = appendHistory(s.state.History, historyEntry(result))
+	}
 	s.state.Results = append([]Result{result}, s.state.Results...)
 	retain := 6
 	for _, target := range s.state.Targets {
@@ -982,15 +1001,22 @@ func (s *Store) AddResult(result Result, html string) error {
 			break
 		}
 	}
-	seen := 0
+	seenPublic, seenInternal := 0, 0
 	kept := s.state.Results[:0]
 	for _, item := range s.state.Results {
 		if item.TargetID != result.TargetID {
 			kept = append(kept, item)
 			continue
 		}
-		seen++
-		if seen <= retain {
+		keep := false
+		if s.resultPublishedLocked(item) {
+			seenPublic++
+			keep = seenPublic <= retain
+		} else {
+			seenInternal++
+			keep = seenInternal <= retain
+		}
+		if keep {
 			kept = append(kept, item)
 			continue
 		}

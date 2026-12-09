@@ -79,3 +79,9 @@ docker build -t degradation-monitor:dev .
 ```
 
 Production hosts should pull the image built by GitHub Actions. They do not need the Go toolchain or a local image build.
+
+## Public display and internal detection cadence
+
+The two protected targets `codex-满血不降智` and `codex-不降智` can run every ten minutes internally while their public view follows Beijing time at 08:00, 10:00, 12:00, 14:00, 16:00, 18:00 and 20:00 daily. Their public next/last-run time, running indicator, cards, detail/artifact endpoints and combined timeline all follow that publication cadence. Normal, degraded and failed scheduled results use the same rule. Manual runs and automatic migration rechecks are internal; they still trigger existing notifications and remediation. Other targets keep their configured cadence and existing display behavior.
+
+Publication intent is encoded in new result ID prefixes (`public_` / `internal_`), selected before retries and preserved across restarts. Legacy results use their actual start time and known recheck IDs; old timeline entries whose detailed record was already pruned estimate the start from completion time and duration. No JSON schema/version changes are needed. Each target keeps up to its configured retention count of public results plus the same number of internal results, so frequent checks cannot evict its public cards or artifacts. The public timeline keeps 60 published entries across all groups. Old images can read the same state; rolling back restores their previous display/retention behavior.

@@ -105,6 +105,10 @@ func (r *Runner) RunningSnapshot() map[string]bool {
 }
 
 func (r *Runner) RunNow(targetID string) bool {
+	return r.runNow(targetID, false)
+}
+
+func (r *Runner) runNow(targetID string, scheduled bool) bool {
 	r.mu.Lock()
 	if r.running[targetID] {
 		r.mu.Unlock()
@@ -118,7 +122,7 @@ func (r *Runner) RunNow(targetID string) bool {
 			delete(r.running, targetID)
 			r.mu.Unlock()
 		}()
-		if err := r.run(context.Background(), targetID); err != nil {
+		if err := r.run(context.Background(), targetID, scheduled); err != nil {
 			slog.Error("monitor run failed", "target_id", targetID, "error", err)
 		}
 	}()
@@ -143,7 +147,7 @@ func (r *Runner) StartScheduler(ctx context.Context) {
 
 func (r *Runner) scheduleDue() {
 	for _, target := range r.store.DueTargets(time.Now().UTC()) {
-		r.RunNow(target.ID)
+		r.runNow(target.ID, true)
 	}
 }
 
@@ -193,21 +197,25 @@ func (r *Runner) ListModels(ctx context.Context, targetID, suppliedKey string) (
 	return models, nil
 }
 
-func (r *Runner) run(ctx context.Context, targetID string) error {
-	result, err := r.runDetection(ctx, targetID, true, true)
+type detectionOptions struct {
+	advanceSchedule, notify, scheduled bool
+}
+
+func (r *Runner) run(ctx context.Context, targetID string, scheduled bool) error {
+	result, err := r.runDetection(ctx, targetID, detectionOptions{advanceSchedule: true, notify: true, scheduled: scheduled})
 	if err == nil {
 		r.remediate(ctx, result)
 	}
 	return err
 }
 
-func (r *Runner) runDetection(ctx context.Context, targetID string, schedule, notify bool) (Result, error) {
+func (r *Runner) runDetection(ctx context.Context, targetID string, options detectionOptions) (Result, error) {
 	target, baseURL, apiKey, err := r.store.TargetSecrets(targetID)
 	if err != nil {
 		return Result{}, err
 	}
 	started := time.Now().UTC()
-	if schedule {
+	if options.advanceSchedule {
 		if err := r.store.ScheduleNext(targetID, started); err != nil {
 			return Result{}, err
 		}
@@ -218,9 +226,16 @@ func (r *Runner) runDetection(ctx context.Context, targetID string, schedule, no
 		ReasoningEffort: target.ReasoningEffort, ServiceTier: target.ServiceTier,
 		Status: "running", StartedAt: started,
 	}
+	prefix := "result_"
+	if separatePublicSchedule(target.Name) {
+		prefix = "internal_"
+		if options.scheduled && publicMonitorSlot(started) {
+			prefix = "public_"
+		}
+	}
 	var failureDetail string
 	for attempt := 1; attempt <= r.maxAttempts; attempt++ {
-		resultID, idErr := randomID("result_")
+		resultID, idErr := randomID(prefix)
 		if idErr != nil {
 			return Result{}, idErr
 		}
@@ -233,7 +248,7 @@ func (r *Runner) runDetection(ctx context.Context, targetID string, schedule, no
 				return Result{}, err
 			}
 			result, _ = r.store.Result(result.ID)
-			if notify {
+			if options.notify {
 				r.notifyResult(result, response)
 			}
 			return result, nil
@@ -259,7 +274,7 @@ func (r *Runner) runDetection(ctx context.Context, targetID string, schedule, no
 	if err := r.finishFailure(result, "请求失败", failureDetail); err != nil {
 		return Result{}, err
 	}
-	if notify {
+	if options.notify {
 		if err := r.notify("连续 3 次请求失败", target.Name+"：连续 3 次请求均失败，请登录后台查看原因"); err != nil {
 			slog.Warn("bark notification failed", "error", err)
 		}

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testStore(t *testing.T) *Store {
@@ -460,7 +463,7 @@ func TestRunnerRetriesThreeTimesAndRestrictsFailureDetail(t *testing.T) {
 	runner.client = server.Client()
 	runner.pollInterval = time.Millisecond
 	runner.retryDelay = time.Millisecond
-	if err := runner.run(t.Context(), target.ID); err == nil {
+	if err := runner.run(t.Context(), target.ID, true); err == nil {
 		t.Fatal("three failed attempts should return an error")
 	}
 	if posts != 3 || notifications != 1 {
@@ -529,7 +532,7 @@ func TestRunnerRetriesThenNotifiesDegradedResult(t *testing.T) {
 	runner.client = server.Client()
 	runner.pollInterval = time.Millisecond
 	runner.retryDelay = time.Millisecond
-	if err := runner.run(t.Context(), target.ID); err != nil {
+	if err := runner.run(t.Context(), target.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if posts != 3 || notifications != 1 {
@@ -604,7 +607,7 @@ func TestRunnerArchivesSuccessfulPelicanResult(t *testing.T) {
 	defer server.Close()
 	runner := NewRunner(store, server.URL)
 	runner.pollInterval = time.Millisecond
-	if err := runner.run(t.Context(), target.ID); err != nil {
+	if err := runner.run(t.Context(), target.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if submitted["base_url"] != "https://gateway.example/v1" || submitted["api_key"] != "sk-test-only" {
@@ -618,6 +621,18 @@ func TestRunnerArchivesSuccessfulPelicanResult(t *testing.T) {
 	if err != nil || !strings.Contains(string(artifact), "safe artifact") {
 		t.Fatalf("artifact was not archived: %v", err)
 	}
+	manual, err := store.AddTarget(TargetInput{Name: "codex-不降智", Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "low", IntervalMinutes: 10, RetainCount: 2, Enabled: true, APIKey: "test-key"})
+	require.NoError(t, err)
+	require.NoError(t, runner.run(t.Context(), manual.ID, false))
+	internal := store.state.Results[0]
+	_, published := store.PublicResult(internal.ID)
+	assert.False(t, published, "manual run must stay internal even when invoked on a public cron slot")
+	_, exists := store.Result(internal.ID)
+	assert.True(t, exists)
+	recheck, err := runner.runDetection(t.Context(), manual.ID, detectionOptions{})
+	require.NoError(t, err)
+	_, published = store.PublicResult(recheck.ID)
+	assert.False(t, published, "migration recheck must stay internal")
 }
 
 func TestAuthRequiresValidSessionAndCSRF(t *testing.T) {
@@ -654,4 +669,124 @@ func TestAuthRequiresValidSessionAndCSRF(t *testing.T) {
 	if called || rejected.Code != http.StatusForbidden {
 		t.Fatalf("missing CSRF token was not rejected: %d", rejected.Code)
 	}
+}
+
+func TestPublicCadenceKeepsCardsAndArtifactsAcrossInternalChecks(t *testing.T) {
+	for _, name := range []string{"codex-满血不降智", "codex-不降智"} {
+		t.Run(name, func(t *testing.T) {
+			store := testStore(t)
+			target, err := store.AddTarget(TargetInput{Name: name, Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "low", CronExpression: "*/10 8-19 * * *; 0 20 * * *", IntervalMinutes: 10, RetainCount: 2, Enabled: true, APIKey: "test-key"})
+			require.NoError(t, err)
+			at := func(hour, minute int) time.Time {
+				return time.Date(2026, 12, 9, hour, minute, 30, 0, time.FixedZone("Asia/Shanghai", 8*3600))
+			}
+			for _, row := range []struct {
+				id           string
+				hour, minute int
+				quality      string
+			}{
+				{"result_legacy_public", 8, 0, "normal"},
+				{"public_after_retry", 10, 10, "degraded"},
+				{"internal_a", 10, 10, "normal"},
+				{"internal_b", 10, 20, "degraded"},
+				{"internal_c", 10, 30, "normal"},
+				{"internal_manual_on_public_slot", 16, 0, "degraded"},
+			} {
+				require.NoError(t, store.AddResult(Result{ID: row.id, TargetID: target.ID, TargetName: name, Status: "succeeded", Quality: row.quality, StartedAt: at(row.hour, row.minute), FinishedAt: at(row.hour, row.minute).Add(time.Minute)}, "<html>artifact</html>"))
+			}
+			pub := store.PublicState(map[string]bool{target.ID: true})
+			results := pub["results"].([]Result)
+			require.Len(t, results, 2)
+			assert.Equal(t, "public_after_retry", results[0].ID)
+			assert.Equal(t, "degraded", results[0].Quality, "publication must not depend on quality")
+			assert.Len(t, store.state.Results, 4, "public and internal records have separate retention budgets")
+			assert.Len(t, pub["history"].([]HistoryEntry), 2, "internal checks cannot evict public timeline")
+			for _, id := range []string{"result_legacy_public", "public_after_retry"} {
+				r, ok := store.PublicResult(id)
+				require.True(t, ok)
+				html, err := store.Artifact(r)
+				require.NoError(t, err)
+				assert.Contains(t, string(html), "artifact")
+			}
+			for _, id := range []string{"internal_c", "internal_manual_on_public_slot"} {
+				_, ok := store.PublicResult(id)
+				assert.False(t, ok)
+				_, ok = store.Result(id)
+				assert.True(t, ok, "internal audit remains available")
+				for _, handler := range []http.HandlerFunc{(&App{store: store}).publicResult, (&App{store: store}).publicArtifact} {
+					req := httptest.NewRequest("GET", "/", nil)
+					req.SetPathValue("id", id)
+					rec := httptest.NewRecorder()
+					handler(rec, req)
+					assert.Equal(t, 404, rec.Code)
+				}
+			}
+			_, err = os.Stat(store.artifactDir + "/internal_a.html")
+			assert.ErrorIs(t, err, os.ErrNotExist)
+			require.NoError(t, store.ScheduleNext(target.ID, at(18, 10)))
+			pub = store.PublicState(map[string]bool{target.ID: true})
+			view := pub["targets"].([]map[string]any)[0]
+			assert.Equal(t, 120, view["interval_minutes"])
+			assert.Equal(t, publicMonitorCron, view["cron_expression"])
+			assert.Equal(t, false, view["running"], "internal checks must not flash a public running indicator")
+			next := view["next_run_at"].(time.Time)
+			local := next.In(time.FixedZone("Asia/Shanghai", 8*3600))
+			assert.Equal(t, 0, local.Minute())
+			assert.Equal(t, 0, local.Hour()%2)
+			admin := store.AdminState(nil)["targets"].([]map[string]any)[0]
+			assert.Equal(t, 10, admin["interval_minutes"])
+			assert.Equal(t, "*/10 8-19 * * *; 0 20 * * *", admin["cron_expression"])
+			reopened, err := NewStore(store.dataDir, store.key)
+			require.NoError(t, err)
+			assert.Len(t, reopened.PublicState(nil)["results"].([]Result), 2)
+			require.NoError(t, reopened.AddResult(Result{ID: "public_failed", TargetID: target.ID, TargetName: name, Status: "failed", StartedAt: at(18, 0), FinishedAt: at(18, 5)}, ""))
+			results = reopened.PublicState(nil)["results"].([]Result)
+			require.Len(t, results, 2)
+			assert.Equal(t, "failed", results[0].Status)
+			_, err = os.Stat(store.artifactDir + "/result_legacy_public.html")
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestLegacyPublicHistoryHidesExtraChecksAfterRestart(t *testing.T) {
+	store := testStore(t)
+	at := func(hour, minute int) time.Time {
+		return time.Date(2026, 12, 9, hour, minute, 30, 0, time.FixedZone("Asia/Shanghai", 8*3600))
+	}
+	store.state.Targets = []Target{{ID: "protected", Name: "codex-不降智", Enabled: true, CronExpression: "*/10 * * * *"}, {ID: "other", Name: "codex-特惠", Enabled: true, CronExpression: defaultDetectionCron}}
+	for _, row := range []struct {
+		id, target, name string
+		hour, minute     int
+	}{
+		{"result_public", "protected", "codex-不降智", 18, 0},
+		{"result_extra", "protected", "codex-不降智", 18, 11},
+		{"result_recheck", "protected", "codex-不降智", 20, 0},
+		{"result_other_manual", "other", "codex-特惠", 18, 13},
+	} {
+		r := Result{ID: row.id, TargetID: row.target, TargetName: row.name, StartedAt: at(row.hour, row.minute), FinishedAt: at(row.hour, row.minute).Add(2 * time.Minute), DurationMS: 120000}
+		store.state.Results = append(store.state.Results, r)
+		store.state.History = append(store.state.History, historyEntry(r))
+	}
+	store.state.Remediations = []RemediationEvent{{ResultID: "source", RecheckID: "result_recheck", State: "completed"}}
+	store.state.History = append(store.state.History, HistoryEntry{ID: "pruned_public_detail", TargetID: "protected", TargetName: "codex-不降智", FinishedAt: at(16, 2), DurationMS: 120000})
+	require.NoError(t, store.persistLocked())
+	reopened, err := NewStore(store.dataDir, store.key)
+	require.NoError(t, err)
+	public := reopened.PublicState(nil)
+	assert.Len(t, public["results"].([]Result), 2)
+	assert.Len(t, public["history"].([]HistoryEntry), 3)
+	_, ok := reopened.Result("result_extra")
+	assert.True(t, ok, "existing private results must not be deleted")
+	_, ok = reopened.PublicResult("result_extra")
+	assert.False(t, ok)
+	_, ok = reopened.PublicResult("result_recheck")
+	assert.False(t, ok)
+	before, err := os.ReadFile(store.statePath)
+	require.NoError(t, err)
+	_, err = NewStore(store.dataDir, store.key)
+	require.NoError(t, err)
+	after, err := os.ReadFile(store.statePath)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "history normalization must be idempotent")
 }

@@ -329,7 +329,7 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 			runner.client = server.Client()
 			runner.pollInterval = time.Nanosecond
 			runner.retryDelay = 0
-			if err := runner.run(context.Background(), target.ID); err != nil {
+			if err := runner.run(context.Background(), target.ID, true); err != nil {
 				t.Fatal(err)
 			}
 			mu.Lock()

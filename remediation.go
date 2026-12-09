@@ -520,7 +520,7 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 		if err := r.store.saveRemediation(event, false); err != nil {
 			event.Message = migrationMessage + "，但处理记录保存失败，未启动复检"
 		} else {
-			recheck, recheckErr := r.runDetection(ctx, result.TargetID, false, false)
+			recheck, recheckErr := r.runDetection(ctx, result.TargetID, detectionOptions{})
 			event.RecheckID = recheck.ID
 			event.State = "completed"
 			switch {
