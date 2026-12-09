@@ -416,7 +416,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	if err = save(); err != nil {
 		return
 	}
-	if record.Outcome == "confirmed_incorrect" || record.Action != "" {
+	if record.Outcome == "confirmed_incorrect" || slices.Contains([]string{"moved", "restored", "uncertain"}, record.Action) {
 		msg := fmt.Sprintf("北京时间 %s\n账号：%s（ID #%d）\n模型：%s · 套餐：%s\n分组：%v\n结果：%s\n%s", time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02 15:04"), record.Name, record.AccountID, config.Model, record.Plan, record.Groups, record.Outcome, record.ActionMessage)
 		for i, a := range record.Attempts {
 			answer := []rune(sanitizeFailureDetail(a.Answer, c.config.SubURL, c.config.SubPassword, c.config.SubAdminKey, c.config.NewToken, config.RecoveryPassword))
