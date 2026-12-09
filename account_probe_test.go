@@ -88,10 +88,12 @@ type probeFixture struct {
 	recovering map[int64]bool
 	putCount   int
 	failedPUT  bool
+	quotaPlans map[int64]string
+	quotaCalls map[int64]int
 }
 
 func newProbeFixture(t *testing.T) *probeFixture {
-	f := &probeFixture{accounts: map[int64]probeAccount{}, answers: map[int64][]string{}, calls: map[int64]int{}, recovering: map[int64]bool{}}
+	f := &probeFixture{accounts: map[int64]probeAccount{}, answers: map[int64][]string{}, calls: map[int64]int{}, recovering: map[int64]bool{}, quotaPlans: map[int64]string{}, quotaCalls: map[int64]int{}}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -108,7 +110,7 @@ func newProbeFixture(t *testing.T) *probeFixture {
 			return
 		}
 		if r.URL.Path == "/api/v1/admin/groups/all" {
-			wrap([]subGroup{{ID: 15, Name: "team", Platform: "openai"}, {ID: 19, Name: "0刀team", Platform: "openai"}, {ID: 18, Name: "降智", Platform: "openai"}, {ID: 7, Name: "other", Platform: "openai"}})
+			wrap([]subGroup{{ID: 15, Name: "team", Platform: "openai"}, {ID: 19, Name: "0刀team", Platform: "openai"}, {ID: 18, Name: "降智", Platform: "openai"}, {ID: 7, Name: "other", Platform: "openai"}, {ID: 6, Name: "free", Platform: "openai"}})
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/accounts/") {
@@ -133,6 +135,31 @@ func newProbeFixture(t *testing.T) *probeFixture {
 			wrap(map[string]any{"items": list, "total": len(list), "page_size": 100})
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/openai/accounts/") {
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/admin/openai/accounts/%d/quota", &id)
+			f.quotaCalls[id]++
+			plan := f.quotaPlans[id]
+			if plan == "" {
+				plan = f.accounts[id].Credentials.Plan
+			}
+			if plan == "fail" {
+				w.WriteHeader(502)
+				return
+			}
+			email := probeAccountEmail(f.accounts[id])
+			stamp := time.Now().Unix()
+			if plan == "mismatch" {
+				email = "other@example.invalid"
+				plan = "free"
+			}
+			if plan == "stale" {
+				stamp -= 3600
+				plan = "free"
+			}
+			wrap(map[string]any{"plan_type": plan, "email": email, "fetched_at": stamp})
+			return
+		}
 		var id int64
 		_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/admin/accounts/%d", &id)
 		account, ok := f.accounts[id]
@@ -148,7 +175,14 @@ func newProbeFixture(t *testing.T) *probeFixture {
 				answer = values[min(index, len(values)-1)]
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			if answer == "unknown" {
+			if answer == "stream_error" || answer == "auth_error" {
+				category, status := "error", 200
+				if answer == "auth_error" {
+					category = "upstream_auth"
+					status = 401
+				}
+				fmt.Fprintf(w, "data: {\"type\":\"probe_complete\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"complete\":false,\"status\":\"failed\",\"category\":%q,\"upstream_status\":%d}\n\n", id, category, status)
+			} else if answer == "unknown" {
 				fmt.Fprintf(w, "data: {\"type\":\"probe_complete\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"complete\":false,\"status\":\"failed\",\"category\":\"transport_error\"}\n\n", id)
 			} else {
 				fmt.Fprint(w, probeStream(id, answer))
@@ -346,7 +380,7 @@ func TestProbeAdminRoutesAndAssetPrivacy(t *testing.T) {
 	auth, err := NewAuth(hex.EncodeToString(hash[:]), make([]byte, 32), "https://monitor.example.invalid", false)
 	require.NoError(t, err)
 	app := &App{store: p.runner.store, runner: p.runner, auth: auth}
-	for _, path := range []string{"/api/admin/account-probes", "/api/admin/account-probes/rounds/round_aa"} {
+	for _, path := range []string{"/api/admin/account-probes", "/api/admin/account-probes/groups", "/api/admin/account-probes/rounds/round_aa"} {
 		response := httptest.NewRecorder()
 		app.routes().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
 		assert.Equal(t, 401, response.Code)
@@ -474,4 +508,187 @@ func TestExternalMigrationJournalCanRestoreButCannotReplay(t *testing.T) {
 	action, _ := p.move(context.Background(), c, recovery, cfg, "round_aa", f.accounts[1], true)
 	assert.Equal(t, "restored", action)
 	assert.ElementsMatch(t, []int64{15, 7}, f.accounts[1].GroupIDs)
+}
+
+func TestProbeRetriesStreamErrorsWithSingleBudget(t *testing.T) {
+	cases := []struct {
+		name    string
+		answers []string
+		outcome string
+		calls   int
+	}{
+		{"transient", []string{"stream_error", "21"}, "pass", 2},
+		{"persistent", []string{"stream_error"}, "unknown", 3},
+		{"auth", []string{"auth_error", "21"}, "unknown", 1},
+		{"error then wrong", []string{"stream_error", "29", "29"}, "mixed", 3},
+		{"wrong then error", []string{"29", "stream_error", "29"}, "mixed", 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, f, c, rec, cfg := probeHarness(t)
+			a := f.add(1, "business", 15)
+			f.answers[1] = tc.answers
+			got, err := p.inspect(context.Background(), c, rec, cfg, "round_aa", a)
+			require.NoError(t, err)
+			assert.Equal(t, tc.outcome, got.Outcome)
+			assert.Len(t, got.Attempts, tc.calls)
+			assert.Equal(t, tc.calls, f.calls[1])
+			assert.Zero(t, f.putCount)
+		})
+	}
+}
+func TestProbeLegacyEmailPolicyAndOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, email, plan string
+		dest              int64
+		prior             string
+	}{
+		{"listed", "listed@example.invalid", "business", 19, ""},
+		{"plus outside list", "outside@example.invalid", "plus", 15, ""},
+		{"owned takes precedence", "listed@example.invalid", "business", 15, "owned"},
+		{"manual edit is not overridden", "listed@example.invalid", "business", 0, "changed"},
+		{"uncertain is not overridden", "listed@example.invalid", "business", 0, "uncertain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, f, c, rec, cfg := probeHarness(t)
+			cfg.AccountPolicy = &ProbeAccountPolicy{LegacyRestore: true, ListGroup: 19, DefaultGroup: 15, Emails: []string{"listed@example.invalid"}}
+			a := f.add(1, tc.plan, 18, 7)
+			a.Credentials.Email = tc.email
+			f.accounts[1] = a
+			if tc.prior != "" {
+				previous := ProbeMovement{AccountID: 1, State: "moved", Before: []int64{15, 7}, After: []int64{18, 7}, DegradedGroup: 18}
+				if tc.prior == "changed" {
+					previous.After = []int64{18}
+				}
+				if tc.prior == "uncertain" {
+					previous.State = "uncertain"
+				}
+				require.NoError(t, p.store.write("movements/1", previous))
+			}
+			got, err := p.inspect(context.Background(), c, rec, cfg, "round_aa", a)
+			require.NoError(t, err)
+			assert.Equal(t, "pass", got.Outcome)
+			assert.Len(t, got.Attempts, 2)
+			if tc.dest == 0 {
+				assert.Equal(t, "skipped", got.Action)
+				assert.Zero(t, f.putCount)
+			} else {
+				assert.Equal(t, "restored", got.Action)
+				assert.ElementsMatch(t, []int64{tc.dest, 7}, f.accounts[1].GroupIDs)
+			}
+		})
+	}
+}
+func TestProbeFreeMigrationRequiresLiveIdentityAndHealthyState(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored, observed, status string
+		recovering                     bool
+		move                           bool
+	}{
+		{"expired plus", "plus", "free", "active", false, true},
+		{"free already", "free", "free", "active", false, true},
+		{"stale cached free", "free", "business", "active", false, false},
+		{"lookup failed", "plus", "fail", "active", false, false},
+		{"wrong identity", "plus", "mismatch", "active", false, false},
+		{"old snapshot", "plus", "stale", "active", false, false},
+		{"auth error", "free", "free", "error", false, false},
+		{"recovering", "free", "free", "active", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, f, c, rec, cfg := probeHarness(t)
+			cfg.AutoRestore = false
+			cfg.AccountPolicy = &ProbeAccountPolicy{AutoFree: true, FreeGroup: 6}
+			a := f.add(1, tc.stored, 18, 7)
+			a.Credentials.Email = "free-check@example.invalid"
+			a.Status = tc.status
+			f.accounts[1] = a
+			f.quotaPlans[1] = tc.observed
+			f.recovering[1] = tc.recovering
+			got, err := p.inspect(context.Background(), c, rec, cfg, "round_aa", a)
+			require.NoError(t, err)
+			if tc.move {
+				assert.Equal(t, "moved_free", got.Action)
+				assert.Empty(t, got.Attempts)
+				assert.Zero(t, f.calls[1])
+				assert.Equal(t, 2, f.quotaCalls[1])
+				assert.ElementsMatch(t, []int64{6, 7}, f.accounts[1].GroupIDs)
+			} else {
+				assert.Zero(t, f.putCount)
+			}
+		})
+	}
+}
+func TestProbePolicyEncryptedAndValidated(t *testing.T) {
+	p, _, _, _, cfg := probeHarness(t)
+	cfg.RecoveryURL = "https://recovery.example.invalid"
+	cfg.AccountPolicy = &ProbeAccountPolicy{LegacyRestore: true, ListGroup: 19, DefaultGroup: 15, Emails: []string{" Listed@example.invalid ", "listed@example.invalid"}, AutoFree: true, FreeGroup: 6}
+	require.NoError(t, p.store.setConfig(cfg))
+	assert.Equal(t, []string{"listed@example.invalid"}, p.store.Config().AccountPolicy.Emails)
+	data, err := os.ReadFile(filepath.Join(p.store.dir, "config.enc"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "listed@example.invalid")
+	snapshot := p.store.Config()
+	snapshot.AccountPolicy.Emails[0] = "different@example.invalid"
+	assert.Equal(t, "listed@example.invalid", p.store.Config().AccountPolicy.Emails[0])
+	cfg.AccountPolicy.Emails = []string{"bad"}
+	require.Error(t, p.store.setConfig(cfg))
+	cfg.AccountPolicy.Emails = nil
+	cfg.AccountPolicy.FreeGroup = 18
+	require.Error(t, p.store.setConfig(cfg))
+}
+
+func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	a := f.add(1, "business", 15)
+	f.answers[1] = []string{"stream_error"}
+	original := f.server.Config.Handler
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/quality-probe") {
+			var record ProbeRecord
+			require.NoError(t, p.store.read("rounds/round_aa/1", &record))
+			assert.Contains(t, []string{"running", "retesting"}, record.Outcome)
+		}
+		original.ServeHTTP(w, r)
+	})
+	bark := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "降智检测", r.URL.Query().Get("group"))
+		w.WriteHeader(502)
+	}))
+	defer bark.Close()
+	p.runner.client = bark.Client()
+	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic-device"))
+	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", got.Notification)
+	var saved ProbeRecord
+	require.NoError(t, p.store.read("rounds/round_aa/1", &saved))
+	assert.Equal(t, "failed", saved.Notification)
+	assert.Len(t, saved.Attempts, 3)
+}
+
+func TestProbeFreeMoveDoesNotOverwriteConcurrentGroupChange(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	cfg.AccountPolicy = &ProbeAccountPolicy{AutoFree: true, FreeGroup: 6}
+	a := f.add(1, "plus", 18)
+	a.Credentials.Email = "free@example.invalid"
+	f.accounts[1] = a
+	f.quotaPlans[1] = "free"
+	original := f.server.Config.Handler
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		original.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, "/quota") {
+			f.mu.Lock()
+			if f.quotaCalls[1] == 2 {
+				changed := f.accounts[1]
+				changed.GroupIDs = []int64{18, 7}
+				f.accounts[1] = changed
+			}
+			f.mu.Unlock()
+		}
+	})
+	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "skipped", got.Action)
+	assert.Zero(t, f.putCount)
+	assert.ElementsMatch(t, []int64{18, 7}, f.accounts[1].GroupIDs)
 }

@@ -80,7 +80,10 @@ func (a ProbeAttempt) fatal() bool {
 	return slices.Contains([]int{401, 403, 404}, a.HTTPStatus) || a.Category == "concurrency_unavailable" || a.Category == "identity_mismatch"
 }
 func (a ProbeAttempt) retryable() bool {
-	return a.Answer == "" && slices.Contains([]int{429, 500, 502, 503, 504}, a.UpstreamStatus)
+	if a.Complete || a.Answer != "" || a.fatal() || slices.Contains([]int{401, 403}, a.UpstreamStatus) {
+		return false
+	}
+	return slices.Contains([]int{429, 500, 502, 503, 504}, a.UpstreamStatus) || slices.Contains([]int{429, 500, 502, 503, 504}, a.HTTPStatus) || (a.HTTPStatus == 200 && slices.Contains([]string{"error", "failed"}, a.Category))
 }
 func (c *remediationClient) probe(ctx context.Context, id int64, model, effort string) (result ProbeAttempt) {
 	result = ProbeAttempt{StartedAt: time.Now().UTC(), Grade: "unknown", Category: "missing_completion"}
@@ -233,11 +236,59 @@ func (c *remediationClient) probe(ctx context.Context, id int64, model, effort s
 // responses are never retained in this object, logs, or evidence files.
 type probeAccount struct {
 	subAccount
-	Type        string `json:"type"`
+	Type            string `json:"type"`
+	ParentAccountID *int64 `json:"parent_account_id"`
+	Extra           struct {
+		Synthetic bool `json:"synthetic_ui_test"`
+	} `json:"extra"`
 	Credentials struct {
-		Plan string `json:"plan_type"`
+		Plan             string `json:"plan_type"`
+		Email            string `json:"email"`
+		ChatGPTAccountID string `json:"chatgpt_account_id"`
+		AuthMode         string `json:"auth_mode"`
+		LegacyAuthMode   string `json:"openai_auth_mode"`
 	} `json:"credentials"`
-	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	ObservedPlan  string    `json:"-"`
+	PlanCheckedAt time.Time `json:"-"`
+}
+
+func probePlan(a probeAccount) string {
+	if a.ObservedPlan != "" {
+		return a.ObservedPlan
+	}
+	return a.Credentials.Plan
+}
+
+// Query the upstream quota endpoint, never infer a Free downgrade from a model error.
+func (c *remediationClient) observeProbePlan(ctx context.Context, a *probeAccount) error {
+	var data struct {
+		Plan      string `json:"plan_type"`
+		AccountID string `json:"account_id"`
+		Email     string `json:"email"`
+		FetchedAt int64  `json:"fetched_at"`
+	}
+	started := time.Now()
+	if err := c.request(ctx, true, http.MethodGet, "/api/v1/admin/openai/accounts/"+strconv.FormatInt(a.ID, 10)+"/quota", nil, &data); err != nil {
+		return errors.New("实时套餐查询失败，本轮不检测或移组")
+	}
+	plan := strings.ToLower(strings.TrimSpace(data.Plan))
+	if plan == "" || !probePlanPattern.MatchString(plan) || data.FetchedAt < started.Unix()-30 || data.FetchedAt > time.Now().Unix()+30 {
+		return errors.New("套餐信息缺失或过期")
+	}
+	expected := strings.TrimSpace(a.Credentials.ChatGPTAccountID)
+	if expected != "" && data.AccountID != expected {
+		return errors.New("套餐账号身份不匹配")
+	}
+	if expected == "" {
+		email := probeAccountEmail(*a)
+		if email == "" || !strings.EqualFold(email, strings.TrimSpace(data.Email)) {
+			return errors.New("套餐邮箱身份不匹配")
+		}
+	}
+	a.ObservedPlan = plan
+	a.PlanCheckedAt = time.Unix(data.FetchedAt, 0).UTC()
+	return nil
 }
 
 func (c *remediationClient) probeAccount(ctx context.Context, id int64) (probeAccount, error) {
@@ -349,6 +400,9 @@ func newRecoveryClient(ctx context.Context, config ProbeConfig, transport *http.
 	return c, nil
 }
 func (c *recoveryClient) idle(ctx context.Context, id int64) (bool, error) {
+	return c.idleForPlan(ctx, id, false)
+}
+func (c *recoveryClient) idleForPlan(ctx context.Context, id int64, allowRateLimited bool) (bool, error) {
 	var a struct {
 		ID     int64  `json:"sub2api_account_id"`
 		Status string `json:"status"`
@@ -365,5 +419,5 @@ func (c *recoveryClient) idle(ctx context.Context, id int64) (bool, error) {
 	if a.ID != id || a.Status == "" {
 		return false, errors.New("恢复状态身份不符")
 	}
-	return a.Status == "healthy", nil
+	return a.Status == "healthy" || (allowRateLimited && a.Status == "rate_limited"), nil
 }

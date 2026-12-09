@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"os"
 	"slices"
 	"strconv"
@@ -118,6 +119,14 @@ func (c *remediationClient) probeGroups(ctx context.Context) ([]subGroup, error)
 }
 func validateProbeGroups(config ProbeConfig, groups []subGroup) error {
 	ids := append(slices.Clone(config.SourceGroups), config.DegradedGroup)
+	if policy := config.AccountPolicy; policy != nil {
+		if policy.LegacyRestore {
+			ids = append(ids, policy.ListGroup, policy.DefaultGroup)
+		}
+		if policy.AutoFree {
+			ids = append(ids, policy.FreeGroup)
+		}
+	}
 	for _, id := range ids {
 		if !slices.ContainsFunc(groups, func(g subGroup) bool { return g.ID == id }) {
 			return errors.New("所选分组不存在或不属于 OpenAI")
@@ -130,7 +139,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 	var client *remediationClient
 	moved := false
 	defer func() {
-		round.FinishedAt = time.Now().UTC()
+		round.ChecksFinishedAt = time.Now().UTC()
 		round.State = "completed"
 		if runErr != nil {
 			round.State = "failed"
@@ -142,7 +151,12 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 		}
 		if moved && ctx.Err() == nil {
 			round.Rechecks = p.recheckGroups(ctx)
+			if ctx.Err() != nil {
+				round.State = "interrupted"
+				round.Message = "分组复检中止或超过本轮时限"
+			}
 		}
+		round.FinishedAt = time.Now().UTC()
 		round.Notification = "none"
 		if config.NotifyAll || round.State != "completed" || round.Counts["confirmed_incorrect"] > 0 || round.Counts["mixed"] > 0 || round.Counts["unknown"] > 0 || moved {
 			round.Notification = "pending"
@@ -151,6 +165,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 				return
 			}
 			msg := fmt.Sprintf("北京时间 %s\n本轮 %d/%d：通过 %d，确认降智 %d，混合 %d，未知 %d，跳过 %d\n%s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.Message)
+			msg += fmt.Sprintf("\nFree 账号 %d；账号检测 %s；含复检 %s", round.Counts["free"], round.ChecksFinishedAt.Sub(round.StartedAt).Round(time.Second), round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
 			if len(round.Rechecks) > 0 {
 				msg += "\n" + strings.Join(round.Rechecks, "\n")
 			}
@@ -163,6 +178,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 				round.Notification = "sent"
 			}
 		}
+		round.FinishedAt = time.Now().UTC()
 		if err := p.store.write("rounds/"+round.ID+"/summary", round); err != nil {
 			slog.Error("probe round save failed")
 		}
@@ -235,7 +251,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 			}
 			round.Completed++
 			round.Counts[record.Outcome]++
-			if record.Action == "moved" || record.Action == "restored" {
+			if record.Action == "moved" || record.Action == "restored" || record.Action == "moved_free" {
 				moved = true
 			}
 			if record.Outcome == "unknown" {
@@ -266,14 +282,15 @@ func persistRoundError(s *ProbeStore, r ProbeRound, prior error) error {
 	return prior
 }
 func eligibleProbe(a probeAccount, c ProbeConfig) string {
-	if a.Platform != "openai" || a.Type != "oauth" {
+	if !supportedProbeAccount(a) {
 		return "unsupported_account"
 	}
-	if len(c.Plans) > 0 {
-		if a.Credentials.Plan == "" {
+	legacyPaid := c.AccountPolicy != nil && c.AccountPolicy.LegacyRestore && c.TestDegraded && slices.Contains(a.GroupIDs, c.DegradedGroup) && slices.Contains([]string{"plus", "business", "team"}, probePlan(a))
+	if len(c.Plans) > 0 && !legacyPaid {
+		if probePlan(a) == "" {
 			return "plan_unknown"
 		}
-		if !slices.Contains(c.Plans, a.Credentials.Plan) {
+		if !slices.Contains(c.Plans, probePlan(a)) {
 			return "plan_filtered"
 		}
 	}
@@ -316,7 +333,35 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	}
 	record.Name = safeAccountName(account.Name)
 	record.Groups = slices.Clone(account.GroupIDs)
-	record.Plan = account.Credentials.Plan
+	record.Plan = probePlan(account)
+	if config.AccountPolicy != nil && config.AccountPolicy.AutoFree && supportedProbeAccount(account) && account.Status == "active" {
+		idle, checkErr := recovery.idleForPlan(ctx, account.ID, true)
+		if checkErr != nil || !idle {
+			record.Reason = "recovery_busy_or_unknown"
+			return
+		}
+		if checkErr = c.observeProbePlan(ctx, &account); checkErr != nil {
+			record.Outcome = "unknown"
+			record.Reason = "plan_lookup_failed"
+			return
+		}
+		record.Plan = probePlan(account)
+		record.PlanCheckedAt = account.PlanCheckedAt
+		if record.Plan == "free" {
+			record.Outcome = "free"
+			if err = save(); err != nil {
+				return
+			}
+			p.runner.remediationMu.Lock()
+			record.Action, record.ActionMessage = p.move(ctx, c, recovery, config, roundID, account, false)
+			p.runner.remediationMu.Unlock()
+			if err = save(); err != nil {
+				return
+			}
+			p.notifyProbeRecord(&record, c, config)
+			return
+		}
+	}
 	if reason := eligibleProbe(account, config); reason != "" {
 		record.Reason = reason
 		return
@@ -331,6 +376,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		record.Reason = "recovery_busy_or_unknown"
 		return
 	}
+	record.Outcome = "running"
 	// Take a durable account snapshot before sending any paid model request.
 	if err = save(); err != nil {
 		return
@@ -340,7 +386,8 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		if freshErr != nil {
 			return ProbeAttempt{Grade: "unknown", Category: "account_read_failed"}
 		}
-		if reason := eligibleProbe(fresh, config); reason != "" || !sameGroupIDs(fresh.GroupIDs, account.GroupIDs) {
+		fresh.ObservedPlan = account.ObservedPlan
+		if reason := eligibleProbe(fresh, config); reason != "" || !sameGroupIDs(fresh.GroupIDs, account.GroupIDs) || fresh.Credentials.Plan != account.Credentials.Plan {
 			return ProbeAttempt{Grade: "unknown", Category: "account_changed"}
 		}
 		idle, checkErr := recovery.idle(ctx, account.ID)
@@ -354,55 +401,59 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		}
 		return a
 	}
-	first := attempt()
-	for i := 1; i < 3 && first.retryable() && err == nil; i++ {
-		if !probeWait(ctx, time.Duration(i)*time.Second) {
+	degraded := slices.Contains(account.GroupIDs, config.DegradedGroup)
+	requiredPasses := 1
+	if degraded && config.AutoRestore {
+		requiredPasses = config.RestorePasses
+	}
+	consecutivePasses, wrong := 0, 0
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			record.Outcome = "retesting"
+			if err = save(); err != nil {
+				return
+			}
+			if !probeWait(ctx, p.delay*time.Duration(i)) {
+				record.Outcome = "unknown"
+				record.Reason = "cancelled"
+				return
+			}
+		}
+		result := attempt()
+		if err != nil {
+			return
+		}
+		record.Reason = result.Category
+		if result.Category == "busy" || result.Category == "account_changed" || result.Category == "recovery_busy_or_unknown" {
+			record.Outcome = "skipped"
+			return
+		}
+		if result.Grade == "pass" {
+			consecutivePasses++
+		} else {
+			consecutivePasses = 0
+		}
+		if result.Grade == "incorrect" {
+			wrong++
+		}
+		if result.fatal() || slices.Contains([]string{"upstream_auth", "credential_expired", "credential_unavailable"}, result.Category) {
+			record.Outcome = "unknown"
 			break
 		}
-		first = attempt()
-	}
-	if err != nil {
-		return
-	}
-	record.Outcome = first.Grade
-	record.Reason = first.Category
-	if first.Category == "busy" || first.Category == "account_changed" || first.Category == "recovery_busy_or_unknown" {
-		record.Outcome = "skipped"
-		return
-	}
-	degraded := slices.Contains(account.GroupIDs, config.DegradedGroup)
-	if first.Grade == "incorrect" {
-		allWrong := true
-		for range 2 {
-			if !probeWait(ctx, p.delay) {
-				allWrong = false
-				break
-			}
-			a := attempt()
-			if a.Grade != "incorrect" {
-				allWrong = false
-			}
-			if err != nil {
-				return
-			}
+		if wrong == 0 && consecutivePasses >= requiredPasses {
+			record.Outcome = "pass"
+			break
 		}
-		record.Outcome = "mixed"
-		if allWrong {
+		if wrong == 3 {
 			record.Outcome = "confirmed_incorrect"
+			break
 		}
-	} else if first.Grade == "pass" && degraded && config.AutoRestore {
-		for i := 1; i < config.RestorePasses; i++ {
-			if !probeWait(ctx, p.delay) {
-				record.Outcome = "mixed"
-				break
-			}
-			a := attempt()
-			if a.Grade != "pass" {
-				record.Outcome = "mixed"
-			}
-			if err != nil {
-				return
-			}
+		record.Outcome = "unknown"
+		if wrong > 0 || result.Grade == "pass" {
+			record.Outcome = "mixed"
+		}
+		if wrong == 0 && result.Grade == "unknown" && !result.retryable() {
+			break
 		}
 	}
 	if err = save(); err != nil {
@@ -416,21 +467,26 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	if err = save(); err != nil {
 		return
 	}
-	if record.Outcome == "confirmed_incorrect" || slices.Contains([]string{"moved", "restored", "uncertain"}, record.Action) {
+	p.notifyProbeRecord(&record, c, config)
+	return
+}
+func (p *AccountProber) notifyProbeRecord(record *ProbeRecord, c *remediationClient, config ProbeConfig) {
+	if record.Outcome == "confirmed_incorrect" || record.Outcome == "unknown" || record.Outcome == "mixed" || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action) {
 		msg := fmt.Sprintf("北京时间 %s\n账号：%s（ID #%d）\n模型：%s · 套餐：%s\n分组：%v\n结果：%s\n%s", time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02 15:04"), record.Name, record.AccountID, config.Model, record.Plan, record.Groups, record.Outcome, record.ActionMessage)
 		for i, a := range record.Attempts {
 			answer := []rune(sanitizeFailureDetail(a.Answer, c.config.SubURL, c.config.SubPassword, c.config.SubAdminKey, c.config.NewToken, config.RecoveryPassword))
 			if len(answer) > 100 {
 				answer = append(answer[:100], '…')
 			}
-			msg += fmt.Sprintf("\n第%d次：%s · %s", i+1, a.Grade, string(answer))
+			msg += fmt.Sprintf("\n第%d次：%s · %s · %s · HTTP %d / 上游 %d", i+1, a.Grade, string(answer), a.Category, a.HTTPStatus, a.UpstreamStatus)
 		}
 		notifyErr := p.runner.notify("糖果账号检测处理", msg)
+		record.Notification = "sent"
 		if notifyErr != nil {
+			record.Notification = "failed"
 			record.ActionMessage += "；Bark 发送失败（不会重做迁移）"
 		}
 	}
-	return
 }
 func safeAccountName(name string) string {
 	name = strings.Join(strings.Fields(name), " ")
@@ -441,7 +497,8 @@ func safeAccountName(name string) string {
 	return name
 }
 func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery *recoveryClient, cfg ProbeConfig, evidence string, tested probeAccount, restore bool) (string, string) {
-	idle, err := recovery.idle(ctx, tested.ID)
+	toFree := cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree && probePlan(tested) == "free" && !tested.PlanCheckedAt.IsZero()
+	idle, err := recovery.idleForPlan(ctx, tested.ID, toFree)
 	if err != nil || !idle {
 		return "skipped", "恢复状态不确定或正在恢复，本轮不移组"
 	}
@@ -449,7 +506,16 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 	if err != nil {
 		return "skipped", "迁移前账号读取失败"
 	}
-	if eligibleProbe(current, cfg) != "" || !sameGroupIDs(current.GroupIDs, tested.GroupIDs) || (!tested.UpdatedAt.IsZero() && !current.UpdatedAt.Equal(tested.UpdatedAt)) {
+	if cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree {
+		if err = c.observeProbePlan(ctx, &current); err != nil || probePlan(current) != probePlan(tested) {
+			return "skipped", "套餐查询失败或套餐发生变化，本轮不移组"
+		}
+	}
+	eligible := eligibleProbe(current, cfg) == ""
+	if toFree {
+		eligible = supportedProbeAccount(current) && current.Status == "active" && (slices.Contains(current.GroupIDs, cfg.DegradedGroup) || slices.ContainsFunc(cfg.SourceGroups, func(id int64) bool { return slices.Contains(current.GroupIDs, id) }))
+	}
+	if !eligible || current.Credentials.Plan != tested.Credentials.Plan || !sameGroupIDs(current.GroupIDs, tested.GroupIDs) || (!tested.UpdatedAt.IsZero() && !current.UpdatedAt.Equal(tested.UpdatedAt)) {
 		return "skipped", "账号套餐、状态或分组已变化，本轮不移组"
 	}
 	p.runner.store.mu.RLock()
@@ -472,8 +538,32 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 	after := slices.Clone(current.GroupIDs)
 	state := "migrating"
 	movement := ProbeMovement{AccountID: current.ID, EvidenceID: evidence, Before: slices.Clone(current.GroupIDs), DegradedGroup: cfg.DegradedGroup, UpdatedAt: time.Now().UTC()}
-	if restore {
-		if err != nil || previous.State != "moved" || previous.DegradedGroup != cfg.DegradedGroup || !sameGroupIDs(previous.After, current.GroupIDs) {
+	if toFree {
+		after = slices.DeleteFunc(after, func(id int64) bool { return id == cfg.DegradedGroup || slices.Contains(cfg.SourceGroups, id) })
+		if !slices.Contains(after, cfg.AccountPolicy.FreeGroup) {
+			after = append(after, cfg.AccountPolicy.FreeGroup)
+		}
+		movement.After = slices.Clone(after)
+		movement.Provenance = "verified_free_plan"
+	} else if restore {
+		if errors.Is(err, os.ErrNotExist) && cfg.AccountPolicy != nil && cfg.AccountPolicy.LegacyRestore && slices.Contains([]string{"plus", "business", "team"}, probePlan(current)) {
+			email := probeAccountEmail(current)
+			if email == "" {
+				return "skipped", "账号缺少可确认的邮箱，无法匹配历史归属"
+			}
+			if slices.ContainsFunc(cfg.SourceGroups, func(id int64) bool { return slices.Contains(current.GroupIDs, id) }) {
+				return "skipped", "历史账号已含来源组，请管理员核对"
+			}
+			dest := cfg.AccountPolicy.DefaultGroup
+			if slices.Contains(cfg.AccountPolicy.Emails, email) {
+				dest = cfg.AccountPolicy.ListGroup
+			}
+			original := slices.DeleteFunc(slices.Clone(current.GroupIDs), func(id int64) bool { return id == cfg.DegradedGroup })
+			original = append(original, dest)
+			previous = ProbeMovement{AccountID: current.ID, Before: original, After: slices.Clone(current.GroupIDs), State: "moved", DegradedGroup: cfg.DegradedGroup, Provenance: "administrator_email_policy"}
+			err = nil
+		}
+		if err != nil || previous.AccountID != current.ID || previous.State != "moved" || previous.DegradedGroup != cfg.DegradedGroup || !sameGroupIDs(previous.After, current.GroupIDs) {
 			return "skipped", "缺少可信原分组记录或分组被手动调整，不自动恢复"
 		}
 		after = slices.Clone(previous.Before)
@@ -500,6 +590,12 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 			return "skipped", "原分组已删除或无权访问，不执行写入"
 		}
 	}
+	// The plan query can take time. Re-read state immediately before the write.
+	latest, readErr := c.probeAccount(ctx, current.ID)
+	idle, recoveryErr := recovery.idleForPlan(ctx, current.ID, toFree)
+	if readErr != nil || recoveryErr != nil || !idle || !sameGroupIDs(latest.GroupIDs, current.GroupIDs) || latest.Status != current.Status || latest.Schedulable != current.Schedulable || latest.Credentials.Plan != current.Credentials.Plan || (!current.UpdatedAt.IsZero() && !latest.UpdatedAt.Equal(current.UpdatedAt)) {
+		return "skipped", "写入前账号或恢复状态已变化，本轮不移组"
+	}
 	movement.State = state
 	movement.UpdatedAt = time.Now().UTC()
 	if err = p.store.write(path, movement); err != nil {
@@ -516,6 +612,9 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 		action = "moved"
 		if restore {
 			action = "restored"
+		}
+		if toFree {
+			action = "moved_free"
 		}
 		movement.State = action
 		names := func(ids []int64) string {
@@ -543,7 +642,7 @@ func (p *AccountProber) groupStats(ctx context.Context, c *remediationClient, co
 	}
 	lines := []string{}
 	for _, g := range groups {
-		if slices.Contains(config.SourceGroups, g.ID) || g.ID == config.DegradedGroup {
+		if slices.Contains(config.SourceGroups, g.ID) || g.ID == config.DegradedGroup || (config.AccountPolicy != nil && config.AccountPolicy.AutoFree && g.ID == config.AccountPolicy.FreeGroup) {
 			stats, err := c.teamStats(ctx, g.ID)
 			if err != nil {
 				lines = append(lines, g.Name+"分组：统计读取失败")
@@ -583,4 +682,29 @@ func (p *AccountProber) recheckGroups(ctx context.Context) []string {
 		messages = append(messages, text)
 	}
 	return messages
+}
+
+// Credentials email is preferred; a bare email name is accepted for legacy imports.
+func probeAccountEmail(a probeAccount) string {
+	value := strings.ToLower(strings.TrimSpace(a.Credentials.Email))
+	if value == "" {
+		value = strings.ToLower(strings.TrimSpace(a.Name))
+	}
+	address, err := mail.ParseAddress(value)
+	if err != nil || address.Address != value {
+		return ""
+	}
+	return value
+}
+
+func supportedProbeAccount(a probeAccount) bool {
+	if a.Platform != "openai" || a.Type != "oauth" || a.ParentAccountID != nil || a.Extra.Synthetic {
+		return false
+	}
+	for _, mode := range []string{a.Credentials.AuthMode, a.Credentials.LegacyAuthMode} {
+		if slices.Contains([]string{"agent_identity", "personalaccesstoken", "personal_access_token"}, strings.ToLower(strings.TrimSpace(mode))) {
+			return false
+		}
+	}
+	return true
 }

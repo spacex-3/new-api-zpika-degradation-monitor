@@ -195,3 +195,24 @@ func (p *AccountProber) finishExternalMove(id int64, state string) error {
 	m.UpdatedAt = time.Now().UTC()
 	return p.store.write(path, m)
 }
+
+func (a *App) probeGroups(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	cfg, err := a.store.RemediationConfig()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "管理配置读取失败"})
+		return
+	}
+	c := a.runner.remediationClient(cfg)
+	if err = c.login(ctx); err != nil {
+		writeJSON(w, 502, map[string]any{"error": "Sub2API 管理连接失败"})
+		return
+	}
+	groups, err := c.probeGroups(ctx)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": "分组读取失败"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"groups": groups})
+}

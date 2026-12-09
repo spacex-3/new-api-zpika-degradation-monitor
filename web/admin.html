@@ -121,7 +121,7 @@
               <label class="field"><span>推理强度</span><select id="probe-effort"><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option></select></label>
               <label class="field"><span>每批并发账号数</span><input id="probe-concurrency" type="number" min="1" max="20" value="10" required /></label>
               <label class="field"><span>内部结果保留天数</span><input id="probe-retain" type="number" min="1" max="30" value="7" required /></label>
-              <label class="field"><span>来源分组（可多选）</span><select id="probe-sources" multiple size="5" aria-label="来源分组"></select><small>先保存管理连接，再点击下方“读取连接与分组”。</small></label>
+              <label class="field"><span>来源分组（可多选）</span><select id="probe-sources" multiple size="5" aria-label="来源分组"></select><small>保存管理连接后自动读取名称，也可点击下方“读取连接与分组”刷新。</small></label>
               <label class="field"><span>降智目标分组</span><select id="probe-degraded" required><option value="">请读取分组</option></select></label>
               <label class="field"><span>套餐范围</span><select id="probe-plan-mode"><option value="business">仅 business</option><option value="custom">指定套餐</option><option value="all">全部套餐（含未知）</option></select></label>
               <label class="field"><span>指定套餐名称（逗号分隔）</span><input id="probe-plans" value="business" placeholder="business,plus,pro" /><small>按账号 plan_type 精确匹配；限定套餐时，未知套餐跳过。</small></label>
@@ -130,6 +130,12 @@
               <label class="switch-row wide"><input id="probe-restore" type="checkbox" /><span>降智组账号通过后恢复原分组（仅有可信迁移记录且分组未被手动调整的账号）</span></label>
               <label class="field"><span>恢复前连续正确次数</span><input id="probe-restore-passes" type="number" min="1" max="3" value="2" required /></label>
               <label class="switch-row"><input id="probe-notify-all" type="checkbox" /><span>正常轮次也发送 Bark 汇总</span></label>
+              <label class="switch-row wide"><input id="probe-legacy-restore" type="checkbox" /><span>为缺少迁移记录的降智账号按邮箱清单恢复分组（Plus / Business）</span></label>
+              <label class="field"><span>清单内账号恢复到</span><select id="probe-list-group"><option value="">请选择分组</option></select></label>
+              <label class="field"><span>清单外账号恢复到</span><select id="probe-default-group"><option value="">请选择分组</option></select></label>
+              <label class="field wide"><span>历史归属邮箱清单（每行一个）</span><textarea id="probe-emails" rows="6" autocomplete="off" spellcheck="false"></textarea><small>仅管理员可见，加密保存。精确匹配邮箱，忽略大小写；已有可信迁移记录优先，手工改组或未确认写入不会被覆盖。</small></label>
+              <label class="switch-row wide"><input id="probe-auto-free" type="checkbox" /><span>每轮读取实时套餐，将已确认 Free 且状态正常的账号移入 Free 组</span></label>
+              <label class="field"><span>Free 目标分组</span><select id="probe-free-group"><option value="">请选择分组</option></select><small>套餐查询失败、身份不符或恢复状态不明时不移组；Free 不执行糖果检测。</small></label>
               <label class="field"><span>401 恢复服务 HTTPS 根地址</span><input id="probe-recovery-url" type="url" autocomplete="off" /></label>
               <label class="field"><span>恢复服务用户名</span><input id="probe-recovery-user" autocomplete="off" /></label>
               <label class="field"><span>恢复服务密码</span><input id="probe-recovery-password" type="password" autocomplete="new-password" /></label>

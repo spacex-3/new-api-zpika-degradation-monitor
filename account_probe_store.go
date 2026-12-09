@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,45 +16,58 @@ import (
 
 const defaultProbeCron = "0 8-20 * * 1-5"
 
+type ProbeAccountPolicy struct {
+	LegacyRestore bool     `json:"legacy_restore"`
+	ListGroup     int64    `json:"list_group"`
+	DefaultGroup  int64    `json:"default_group"`
+	Emails        []string `json:"emails"`
+	AutoFree      bool     `json:"auto_free"`
+	FreeGroup     int64    `json:"free_group"`
+}
+
 type ProbeConfig struct {
-	Enabled          bool      `json:"enabled"`
-	AutoMigrate      bool      `json:"auto_migrate"`
-	TestDegraded     bool      `json:"test_degraded"`
-	AutoRestore      bool      `json:"auto_restore"`
-	RestorePasses    int       `json:"restore_passes"`
-	SourceGroups     []int64   `json:"source_groups"`
-	DegradedGroup    int64     `json:"degraded_group"`
-	Plans            []string  `json:"plans"` // empty means all plans, including unknown
-	Cron             string    `json:"cron_expression"`
-	Model            string    `json:"model"`
-	Effort           string    `json:"reasoning_effort"`
-	Concurrency      int       `json:"concurrency"`
-	RetainDays       int       `json:"retain_days"`
-	NotifyAll        bool      `json:"notify_all"`
-	RecoveryURL      string    `json:"recovery_url,omitempty"`
-	RecoveryUser     string    `json:"recovery_user,omitempty"`
-	RecoveryPassword string    `json:"recovery_password,omitempty"`
-	NextRunAt        time.Time `json:"next_run_at"`
-	LastSkippedAt    time.Time `json:"last_skipped_at"`
+	AccountPolicy    *ProbeAccountPolicy `json:"account_policy,omitempty"`
+	Enabled          bool                `json:"enabled"`
+	AutoMigrate      bool                `json:"auto_migrate"`
+	TestDegraded     bool                `json:"test_degraded"`
+	AutoRestore      bool                `json:"auto_restore"`
+	RestorePasses    int                 `json:"restore_passes"`
+	SourceGroups     []int64             `json:"source_groups"`
+	DegradedGroup    int64               `json:"degraded_group"`
+	Plans            []string            `json:"plans"` // empty means all plans, including unknown
+	Cron             string              `json:"cron_expression"`
+	Model            string              `json:"model"`
+	Effort           string              `json:"reasoning_effort"`
+	Concurrency      int                 `json:"concurrency"`
+	RetainDays       int                 `json:"retain_days"`
+	NotifyAll        bool                `json:"notify_all"`
+	RecoveryURL      string              `json:"recovery_url,omitempty"`
+	RecoveryUser     string              `json:"recovery_user,omitempty"`
+	RecoveryPassword string              `json:"recovery_password,omitempty"`
+	NextRunAt        time.Time           `json:"next_run_at"`
+	LastSkippedAt    time.Time           `json:"last_skipped_at"`
 }
 type ProbeRound struct {
-	ID           string         `json:"id"`
-	StartedAt    time.Time      `json:"started_at"`
-	FinishedAt   time.Time      `json:"finished_at"`
-	State        string         `json:"state"`
-	Message      string         `json:"message"`
-	Model        string         `json:"model"`
-	Benchmark    string         `json:"benchmark"`
-	AccountIDs   []int64        `json:"account_ids,omitempty"`
-	Counts       map[string]int `json:"counts"`
-	Total        int            `json:"total"`
-	Completed    int            `json:"completed"`
-	Notification string         `json:"notification"`
-	Rechecks     []string       `json:"rechecks,omitempty"`
+	ChecksFinishedAt time.Time      `json:"checks_finished_at"`
+	ID               string         `json:"id"`
+	StartedAt        time.Time      `json:"started_at"`
+	FinishedAt       time.Time      `json:"finished_at"`
+	State            string         `json:"state"`
+	Message          string         `json:"message"`
+	Model            string         `json:"model"`
+	Benchmark        string         `json:"benchmark"`
+	AccountIDs       []int64        `json:"account_ids,omitempty"`
+	Counts           map[string]int `json:"counts"`
+	Total            int            `json:"total"`
+	Completed        int            `json:"completed"`
+	Notification     string         `json:"notification"`
+	Rechecks         []string       `json:"rechecks,omitempty"`
 }
 type ProbeRecord struct {
 	AccountID     int64          `json:"account_id"`
 	Name          string         `json:"name"`
+	PlanCheckedAt time.Time      `json:"plan_checked_at,omitempty"`
+	Notification  string         `json:"notification,omitempty"`
 	Plan          string         `json:"plan"`
 	Groups        []int64        `json:"groups"`
 	Outcome       string         `json:"outcome"`
@@ -65,11 +79,12 @@ type ProbeRecord struct {
 }
 
 // The latest owned movement is kept separately from expiring probe history.
-// It is the only authority for automatic restoration; old untracked accounts
-// and manual group changes never acquire an inferred original group.
+// It takes precedence over the optional administrator email policy for legacy
+// accounts. Manual changes and uncertain writes never acquire inferred provenance.
 type ProbeMovement struct {
 	AccountID     int64     `json:"account_id"`
 	EvidenceID    string    `json:"evidence_id"`
+	Provenance    string    `json:"provenance,omitempty"`
 	Before        []int64   `json:"before"`
 	After         []int64   `json:"after"`
 	State         string    `json:"state"`
@@ -175,11 +190,43 @@ func (p *ProbeStore) Config() ProbeConfig {
 	c := p.config
 	c.SourceGroups = slices.Clone(c.SourceGroups)
 	c.Plans = slices.Clone(c.Plans)
+	if c.AccountPolicy != nil {
+		policy := *c.AccountPolicy
+		policy.Emails = slices.Clone(policy.Emails)
+		c.AccountPolicy = &policy
+	}
 	return c
 }
 func (p *ProbeStore) setConfig(input ProbeConfig) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if input.AccountPolicy == nil {
+		input.AccountPolicy = p.config.AccountPolicy
+	}
+	if input.AccountPolicy != nil {
+		policy := *input.AccountPolicy
+		policy.Emails = slices.Clone(policy.Emails)
+		if len(policy.Emails) > 5000 {
+			return errors.New("历史归属清单最多 5000 个邮箱")
+		}
+		for i, email := range policy.Emails {
+			email = strings.ToLower(strings.TrimSpace(email))
+			address, err := mail.ParseAddress(email)
+			if err != nil || address.Address != email || len(email) > 254 {
+				return errors.New("历史归属清单包含无效邮箱")
+			}
+			policy.Emails[i] = email
+		}
+		slices.Sort(policy.Emails)
+		policy.Emails = slices.Compact(policy.Emails)
+		if policy.LegacyRestore && (policy.ListGroup <= 0 || policy.DefaultGroup <= 0 || policy.ListGroup == policy.DefaultGroup || !slices.Contains(input.SourceGroups, policy.ListGroup) || !slices.Contains(input.SourceGroups, policy.DefaultGroup)) {
+			return errors.New("历史恢复目标必须是两个不同的来源分组")
+		}
+		if policy.AutoFree && (policy.FreeGroup <= 0 || policy.FreeGroup == input.DegradedGroup || slices.Contains(input.SourceGroups, policy.FreeGroup) || policy.FreeGroup == policy.ListGroup || policy.FreeGroup == policy.DefaultGroup) {
+			return errors.New("Free 目标必须独立于来源组和降智组")
+		}
+		input.AccountPolicy = &policy
+	}
 	input.RecoveryURL = firstNonEmpty(strings.TrimSpace(input.RecoveryURL), p.config.RecoveryURL)
 	input.RecoveryUser = firstNonEmpty(strings.TrimSpace(input.RecoveryUser), p.config.RecoveryUser)
 	input.RecoveryPassword = firstNonEmpty(input.RecoveryPassword, p.config.RecoveryPassword)
