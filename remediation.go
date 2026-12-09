@@ -241,6 +241,10 @@ type subGroup struct {
 }
 
 func (c *remediationClient) groups(ctx context.Context) (int64, int64, error) {
+	return c.groupsForSource(ctx, "team")
+}
+
+func (c *remediationClient) groupsForSource(ctx context.Context, source string) (int64, int64, error) {
 	var groups []subGroup
 	if err := c.request(ctx, true, http.MethodGet, "/api/v1/admin/groups/all", nil, &groups); err != nil {
 		return 0, 0, err
@@ -250,7 +254,7 @@ func (c *remediationClient) groups(ctx context.Context) (int64, int64, error) {
 		if group.Platform != "openai" {
 			continue
 		}
-		if group.Name == "team" {
+		if group.Name == source {
 			team = append(team, group.ID)
 		}
 		if group.Name == "降智" {
@@ -258,7 +262,7 @@ func (c *remediationClient) groups(ctx context.Context) (int64, int64, error) {
 		}
 	}
 	if len(team) != 1 || len(degraded) != 1 || team[0] <= 0 || degraded[0] <= 0 || team[0] == degraded[0] {
-		return 0, 0, errors.New("无法唯一确认 openai 的 team 和降智分组")
+		return 0, 0, fmt.Errorf("无法唯一确认 openai 的 %s 和降智分组", source)
 	}
 	return team[0], degraded[0], nil
 }
@@ -480,9 +484,10 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 	}
 	if migrated {
 		event.State = "rechecking"
-		event.Message = fmt.Sprintf("账号 #%d 已从 team 迁移至降智，等待分组复检", event.AccountID)
+		migrationMessage := event.Message
+		event.Message = migrationMessage + "，等待分组复检"
 		if err := r.store.saveRemediation(event, false); err != nil {
-			event.Message = "账号已迁移，但处理记录保存失败，未启动复检"
+			event.Message = migrationMessage + "，但处理记录保存失败，未启动复检"
 		} else {
 			recheck, recheckErr := r.runDetection(ctx, result.TargetID, false, false)
 			event.RecheckID = recheck.ID
@@ -497,6 +502,7 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 			default:
 				event.Message = "账号已迁移；分组复检结果无法判定，请管理员查看"
 			}
+			event.Message = migrationMessage + "；" + strings.TrimPrefix(event.Message, "账号已迁移；")
 		}
 	}
 	statsText := "team分组：统计读取失败"
@@ -538,10 +544,19 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 		return team, false, err
 	}
 	event.LogID = log.ID
-	if log.Channel != 23 || log.ChannelName != "sub2api_pro" {
-		return team, false, fmt.Errorf("实际请求使用渠道 #%d，未命中 #23 sub2api_pro，未执行迁移", log.Channel)
+	sourceName, source := "team", team
+	switch {
+	case log.Channel == 23 && log.ChannelName == "sub2api_pro":
+	case log.Channel == 143 && log.ChannelName == "sub2api_pro_0 刀":
+		sourceName = "0刀team"
+		source, degraded, err = c.groupsForSource(ctx, sourceName)
+		if err != nil {
+			return team, false, err
+		}
+	default:
+		return team, false, fmt.Errorf("实际请求使用渠道 #%d，未命中允许的 #23 sub2api_pro 或 #143 sub2api_pro_0 刀，未执行迁移", log.Channel)
 	}
-	usage, err := c.matchSub(ctx, log, team)
+	usage, err := c.matchSub(ctx, log, source)
 	if err != nil {
 		return team, false, err
 	}
@@ -551,11 +566,11 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 	if err != nil {
 		return team, false, err
 	}
-	if !slices.Contains(account.GroupIDs, team) || slices.Contains(account.GroupIDs, degraded) {
-		return team, false, errors.New("账号当前已不在 team 或已属于降智分组，未执行迁移")
+	if !slices.Contains(account.GroupIDs, source) || slices.Contains(account.GroupIDs, degraded) {
+		return team, false, fmt.Errorf("账号当前已不在 %s 或已属于降智分组，未执行迁移", sourceName)
 	}
 	groups := slices.Clone(account.GroupIDs)
-	groups = slices.DeleteFunc(groups, func(id int64) bool { return id == team })
+	groups = slices.DeleteFunc(groups, func(id int64) bool { return id == source })
 	groups = append(groups, degraded)
 	event.State = "migrating"
 	event.Message = "已记录迁移意图；若服务中断，请管理员核对账号分组"
@@ -575,13 +590,14 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 	// effect; any uncertainty remains recorded and blocks another migration.
 	writeErr := c.request(ctx, true, http.MethodPut, "/api/v1/admin/accounts/"+strconv.FormatInt(account.ID, 10), map[string]any{"group_ids": groups}, nil)
 	verified, readErr := c.account(ctx, account.ID)
-	if readErr != nil || slices.Contains(verified.GroupIDs, team) || !slices.Contains(verified.GroupIDs, degraded) || !sameGroupIDs(groups, verified.GroupIDs) {
+	if readErr != nil || slices.Contains(verified.GroupIDs, source) || !slices.Contains(verified.GroupIDs, degraded) || !sameGroupIDs(groups, verified.GroupIDs) {
 		event.State = "uncertain"
 		return team, false, errors.New("迁移结果未能确认，未重试写入；请管理员检查账号和处理记录")
 	}
 	if writeErr != nil {
 		slog.Info("account migration verified after failed response", "account_id", account.ID)
 	}
+	event.Message = fmt.Sprintf("账号 #%d 已从 %s 迁移至降智", account.ID, sourceName)
 	return team, true, nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -133,7 +134,12 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 		message        string
 	}{
 		{"migrates and verifies group", "ok", 1, 2, "分组复检正常"},
-		{"other channel is untouched", "channel", 0, 1, "未命中 #23"},
+		{"other channel is untouched", "channel", 0, 1, "未命中允许的 #23"},
+		{"zero-cost team migrates and rechecks", "zero-team", 1, 2, "已从 0刀team 迁移至降智"},
+		{"zero-cost normal target migrates", "zero-team-normal", 1, 2, "已从 0刀team 迁移至降智"},
+		{"zero-cost wrong channel name rejected", "zero-team-wrong-name", 0, 1, "未命中允许的 #23"},
+		{"zero-cost wrong account membership rejected", "zero-team-wrong-membership", 0, 1, "账号当前已不在 0刀team"},
+		{"zero-cost duplicate source group rejected", "zero-team-ambiguous-group", 0, 1, "无法唯一确认 openai 的 0刀team"},
 		{"ambiguous newapi log", "new-ambiguous", 0, 1, "newapi 请求匹配到 2 条"},
 		{"incomplete newapi page", "new-incomplete", 0, 1, "分页不完整"},
 		{"ambiguous sub2api log", "sub-ambiguous", 0, 1, "sub2api 请求匹配到 2 条"},
@@ -149,7 +155,18 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 			store := testStore(t)
 			var mu sync.Mutex
 			checks, writes := 0, 0
-			groups := []int64{15, 7}
+			sourceID := int64(15)
+			targetName, tokenName := "codex-满血不降智", "鹈鹕-满血"
+			if strings.HasPrefix(tc.mode, "zero-team") {
+				sourceID = 19
+			}
+			if tc.mode == "zero-team-normal" {
+				targetName, tokenName = "codex-不降智", "鹈鹕-不降智"
+			}
+			groups := []int64{sourceID, 7}
+			if tc.mode == "zero-team-wrong-membership" {
+				groups = []int64{15, 7}
+			}
 			if tc.mode == "moved" {
 				groups = []int64{17}
 			}
@@ -169,12 +186,22 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 					}
 					writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]string{"access_token": "session-secret"}})
 				case req.URL.Path == "/api/v1/admin/groups/all":
-					writeJSON(w, 200, map[string]any{"code": 0, "data": []subGroup{{15, "team", "openai"}, {18, "降智", "openai"}}})
+					items := []subGroup{{15, "team", "openai"}, {18, "降智", "openai"}, {19, "0刀team", "openai"}}
+					if tc.mode == "zero-team-ambiguous-group" {
+						items = append(items, subGroup{20, "0刀team", "openai"})
+					}
+					writeJSON(w, 200, map[string]any{"code": 0, "data": items})
 				case req.URL.Path == "/api/log/":
 					if req.Header.Get("Authorization") != "Bearer admin-secret" || req.Header.Get("New-Api-User") != "1" {
 						t.Error("newapi admin credentials missing")
 					}
-					item := newUsage{ID: 100, CreatedAt: finished.Unix(), Group: "codex-满血不降智", TokenName: "鹈鹕-满血", Model: "gpt-6.1-sol", Channel: 23, ChannelName: "sub2api_pro", InputTokens: 4328, OutputTokens: 2239}
+					item := newUsage{ID: 100, CreatedAt: finished.Unix(), Group: targetName, TokenName: tokenName, Model: "gpt-6.1-sol", Channel: 23, ChannelName: "sub2api_pro", InputTokens: 4328, OutputTokens: 2239}
+					if strings.HasPrefix(tc.mode, "zero-team") {
+						item.Channel, item.ChannelName = 143, "sub2api_pro_0 刀"
+						if tc.mode == "zero-team-wrong-name" {
+							item.ChannelName = "sub2api_pro"
+						}
+					}
 					if tc.mode == "channel" {
 						item.Channel = 113
 						item.ChannelName = "another"
@@ -192,10 +219,10 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 					writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{"total": total, "items": items}})
 				case req.URL.Path == "/api/v1/admin/usage":
 					subCalls++
-					if req.Header.Get("Authorization") != "Bearer session-secret" || req.URL.Query().Get("group_id") != "15" {
+					if req.Header.Get("Authorization") != "Bearer session-secret" || req.URL.Query().Get("group_id") != strconv.FormatInt(sourceID, 10) {
 						t.Error("sub2api auth/filter missing")
 					}
-					item := subUsage{ID: 200, AccountID: 99, GroupID: 15, Model: "gpt-6.1-sol", CreatedAt: finished, InputTokens: 232, CacheReadTokens: 4096, OutputTokens: 2239}
+					item := subUsage{ID: 200, AccountID: 99, GroupID: sourceID, Model: "gpt-6.1-sol", CreatedAt: finished, InputTokens: 232, CacheReadTokens: 4096, OutputTokens: 2239}
 					if tc.mode == "tokens" {
 						item.CacheReadTokens = 1
 					}
@@ -279,7 +306,7 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 			if err := store.SetBarkURL(server.URL + "/device"); err != nil {
 				t.Fatal(err)
 			}
-			target, err := store.AddTarget(TargetInput{Name: "codex-满血不降智", Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "low", IntervalMinutes: 120, RetainCount: 6, Enabled: true, APIKey: "sk-monitor-secret"})
+			target, err := store.AddTarget(TargetInput{Name: targetName, Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "low", IntervalMinutes: 120, RetainCount: 6, Enabled: true, APIKey: "sk-monitor-secret"})
 			if err != nil {
 				t.Fatal(err)
 			}
