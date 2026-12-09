@@ -85,13 +85,14 @@
         <section class="panel">
           <div class="panel-heading">
             <h2>降智账号自动处理</h2>
-            <p id="remediation-status">默认关闭。仅处理 codex-满血不降智、codex-不降智中实际经过 #23 sub2api_pro 的请求。</p>
+            <p id="remediation-status">默认关闭。仅处理两个保护分组中实际经过 #23 sub2api_pro 或 #143 sub2api_pro_0 刀的请求。</p>
           </div>
           <form id="remediation-form">
             <div class="form-grid">
               <label class="switch-row wide"><input id="remediation-enabled" type="checkbox" /><span>启用：唯一匹配 team 账号后移至降智分组，并复检一次</span></label>
               <label class="field"><span>sub2api 站点根地址</span><input id="remediation-sub-url" type="url" placeholder="https://example.com" autocomplete="off" /></label>
               <label class="field"><span>sub2api 管理员邮箱</span><input id="remediation-sub-email" type="email" autocomplete="off" /></label>
+              <label class="field"><span>sub2api 管理员 Key（可选，填写后优先使用）</span><input id="remediation-sub-admin-key" type="password" autocomplete="new-password" /><small>使用管理员 Key，不是普通用户模型 Key；留空保留原配置。</small></label>
               <label class="field"><span>sub2api 管理员密码</span><input id="remediation-sub-password" type="password" autocomplete="new-password" /></label>
               <label class="field"><span>主站 newapi 根地址</span><input id="remediation-new-url" type="url" placeholder="https://example.com" autocomplete="off" /></label>
               <label class="field"><span>newapi 管理令牌</span><input id="remediation-new-token" type="password" autocomplete="new-password" /></label>
@@ -108,6 +109,46 @@
           </form>
           <div class="panel-heading"><h3>最近自动处理记录</h3><p>仅管理员可见。未确认的迁移不会自动重试，请人工核对账号分组。</p></div>
           <div id="remediation-list" class="failure-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading"><h2>逐账号糖果检测</h2><p>仅管理员可见。直接检测正式 Sub2API 指定账号，本地判题，不调用 Manxue。恢复中的账号跳过，下一轮重新检查。</p></div>
+          <form id="probe-form">
+            <div class="form-grid">
+              <label class="switch-row wide"><input id="probe-enabled" type="checkbox" /><span>启用定时账号检测（默认关闭，先升级正式 Sub2API）</span></label>
+              <label class="field wide"><span>Cron（北京时间）</span><input id="probe-cron" value="0 8-20 * * 1-5" required /><small>默认周一至周五 08:00–20:00 每小时一轮；上轮未结束不叠加。</small></label>
+              <label class="field"><span>模型</span><input id="probe-model" value="gpt-6.1-sol" required maxlength="128" /></label>
+              <label class="field"><span>推理强度</span><select id="probe-effort"><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option></select></label>
+              <label class="field"><span>每批并发账号数</span><input id="probe-concurrency" type="number" min="1" max="10" value="10" required /></label>
+              <label class="field"><span>内部结果保留天数</span><input id="probe-retain" type="number" min="1" max="30" value="7" required /></label>
+              <label class="field"><span>来源分组（可多选）</span><select id="probe-sources" multiple size="5" aria-label="来源分组"></select><small>先保存管理连接，再点击下方“读取连接与分组”。</small></label>
+              <label class="field"><span>降智目标分组</span><select id="probe-degraded" required><option value="">请读取分组</option></select></label>
+              <label class="field"><span>套餐范围</span><select id="probe-plan-mode"><option value="business">仅 business</option><option value="custom">指定套餐</option><option value="all">全部套餐（含未知）</option></select></label>
+              <label class="field"><span>指定套餐名称（逗号分隔）</span><input id="probe-plans" value="business" placeholder="business,plus,pro" /><small>按账号 plan_type 精确匹配；限定套餐时，未知套餐跳过。</small></label>
+              <label class="switch-row wide"><input id="probe-migrate" type="checkbox" /><span>三次完整错答后，自动移除选中的来源组并加入降智组</span></label>
+              <label class="switch-row wide"><input id="probe-test-degraded" type="checkbox" checked /><span>同时检测降智组（仍受套餐过滤）</span></label>
+              <label class="switch-row wide"><input id="probe-restore" type="checkbox" /><span>降智组账号通过后恢复原分组（仅有可信迁移记录且分组未被手动调整的账号）</span></label>
+              <label class="field"><span>恢复前连续正确次数</span><input id="probe-restore-passes" type="number" min="1" max="3" value="2" required /></label>
+              <label class="switch-row"><input id="probe-notify-all" type="checkbox" /><span>正常轮次也发送 Bark 汇总</span></label>
+              <label class="field"><span>401 恢复服务 HTTPS 根地址</span><input id="probe-recovery-url" type="url" autocomplete="off" /></label>
+              <label class="field"><span>恢复服务用户名</span><input id="probe-recovery-user" autocomplete="off" /></label>
+              <label class="field"><span>恢复服务密码</span><input id="probe-recovery-password" type="password" autocomplete="new-password" /></label>
+              <label class="field"><span>检测后台管理员口令（保存时验证）</span><input id="probe-admin-token" type="password" autocomplete="current-password" required /></label>
+            </div>
+            <p>地址与凭据加密保存，不回显，留空保留已有值。恢复服务不可达或账号恢复状态未知时跳过检测，不猜测账号状态。仅检测模式不会修改分组。</p>
+            <div class="notification-actions">
+              <button class="button primary" type="submit">保存账号检测设置</button>
+              <button id="probe-test" class="button secondary" type="button">读取连接与分组</button>
+              <button id="probe-run" class="button secondary" type="button">立即运行一轮</button>
+              <label class="field"><span>单账号验收 ID</span><input id="probe-single-id" type="number" min="1" /></label>
+              <button id="probe-single" class="button secondary" type="button">检测此账号</button>
+              <button id="probe-stop" class="button secondary" type="button">停止本轮</button>
+              <button id="probe-refresh" class="button secondary" type="button">刷新结果</button>
+            </div>
+          </form>
+          <p id="probe-feedback" role="status"></p><p id="probe-status"></p>
+          <div id="probe-rounds" class="failure-list"></div>
+          <div id="probe-details" class="failure-list" hidden></div>
         </section>
 
         <section class="panel">
@@ -137,7 +178,7 @@
           <div class="panel-heading split-heading">
             <div>
               <h2>检测分组</h2>
-              <p>公开页按此顺序固定显示分组列；默认鹈鹕骑行，北京时间 08:00 至 20:00，工作日每 2 小时、周末每 4 小时执行一次。</p>
+              <p>公开页按此顺序固定显示分组列；所有鹈鹕检测均为北京时间 08:00 至 20:00，工作日每 2 小时、周末每 4 小时执行一次。</p>
             </div>
             <button id="new-target" class="button primary" type="button">新增分组</button>
           </div>
@@ -239,5 +280,6 @@
 
     <div id="toast" class="toast" role="status" hidden></div>
     <script src="{{admin.js}}" defer></script>
+    <script src="{{probe-admin.js}}" defer></script>
   </body>
 </html>

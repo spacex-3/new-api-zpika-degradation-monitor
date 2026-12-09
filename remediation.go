@@ -23,6 +23,7 @@ type RemediationConfig struct {
 	SubURL          string `json:"sub_url"`
 	SubEmail        string `json:"sub_email"`
 	SubPassword     string `json:"sub_password"`
+	SubAdminKey     string `json:"sub_admin_key"`
 	NewURL          string `json:"new_url"`
 	NewToken        string `json:"new_token"`
 	NewUserID       int64  `json:"new_user_id"`
@@ -81,6 +82,7 @@ func (s *Store) SetRemediationConfig(input RemediationConfig) error {
 	input.SubURL = firstNonEmpty(strings.TrimSpace(input.SubURL), previous.SubURL)
 	input.SubEmail = firstNonEmpty(strings.TrimSpace(input.SubEmail), previous.SubEmail)
 	input.SubPassword = firstNonEmpty(input.SubPassword, previous.SubPassword)
+	input.SubAdminKey = firstNonEmpty(strings.TrimSpace(input.SubAdminKey), previous.SubAdminKey)
 	input.NewURL = firstNonEmpty(strings.TrimSpace(input.NewURL), previous.NewURL)
 	input.NewToken = firstNonEmpty(strings.TrimSpace(input.NewToken), previous.NewToken)
 	if input.NewUserID == 0 {
@@ -100,10 +102,10 @@ func (s *Store) SetRemediationConfig(input RemediationConfig) error {
 			return err
 		}
 	}
-	if input.Enabled && (input.SubURL == "" || input.SubEmail == "" || input.SubPassword == "" || input.NewURL == "" || input.NewToken == "" || input.NewUserID <= 0) {
+	if input.Enabled && (input.SubURL == "" || (input.SubAdminKey == "" && (input.SubEmail == "" || input.SubPassword == "")) || input.NewURL == "" || input.NewToken == "" || input.NewUserID <= 0) {
 		return errors.New("启用前请完整填写两个站点的管理凭据")
 	}
-	if len(input.SubEmail) > 254 || len(input.SubPassword) > 4096 || len(input.NewToken) > 4096 || len(input.FullTokenName) > 100 || len(input.NormalTokenName) > 100 {
+	if len(input.SubAdminKey) > 4096 || len(input.SubEmail) > 254 || len(input.SubPassword) > 4096 || len(input.NewToken) > 4096 || len(input.FullTokenName) > 100 || len(input.NormalTokenName) > 100 {
 		return errors.New("配置字段过长")
 	}
 	data, err := json.Marshal(input)
@@ -190,8 +192,8 @@ func (c *remediationClient) request(ctx context.Context, sub bool, method, path 
 		return errors.New("管理请求创建失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if sub && c.subToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.subToken)
+	if sub {
+		c.authorizeSub(req)
 	}
 	if !sub {
 		req.Header.Set("Authorization", "Bearer "+c.config.NewToken)
@@ -225,7 +227,18 @@ func (c *remediationClient) request(ctx context.Context, sub bool, method, path 
 	return nil
 }
 
+func (c *remediationClient) authorizeSub(req *http.Request) {
+	if c.config.SubAdminKey != "" {
+		req.Header.Set("x-api-key", c.config.SubAdminKey)
+	} else if c.subToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.subToken)
+	}
+}
+
 func (c *remediationClient) login(ctx context.Context) error {
+	if c.config.SubAdminKey != "" {
+		return nil
+	}
 	var data struct {
 		AccessToken string `json:"access_token"`
 	}
@@ -538,7 +551,7 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 	}
 	statsText := "team分组：统计读取失败"
 	// A failed initial login must not trigger another credential attempt.
-	if client.subToken != "" {
+	if client.subToken != "" || client.config.SubAdminKey != "" {
 		if team == 0 {
 			team, _, _ = client.groups(ctx)
 		}
@@ -623,14 +636,28 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 	}
 	// Never retry a PUT after a timeout. A fresh GET determines whether it took
 	// effect; any uncertainty remains recorded and blocks another migration.
+	if r.probes != nil {
+		if err := r.probes.trackExternalMove(ctx, c, *event, account.GroupIDs, groups, degraded); err != nil {
+			return team, false, err
+		}
+	}
 	writeErr := c.request(ctx, true, http.MethodPut, "/api/v1/admin/accounts/"+strconv.FormatInt(account.ID, 10), map[string]any{"group_ids": groups}, nil)
 	verified, readErr := c.account(ctx, account.ID)
 	if readErr != nil || slices.Contains(verified.GroupIDs, source) || !slices.Contains(verified.GroupIDs, degraded) || !sameGroupIDs(groups, verified.GroupIDs) {
 		event.State = "uncertain"
+		if r.probes != nil {
+			_ = r.probes.finishExternalMove(account.ID, "uncertain")
+		}
 		return team, false, errors.New("迁移结果未能确认，未重试写入；请管理员检查账号和处理记录")
 	}
 	if writeErr != nil {
 		slog.Info("account migration verified after failed response", "account_id", account.ID)
+	}
+	if r.probes != nil {
+		if err := r.probes.finishExternalMove(account.ID, "moved"); err != nil {
+			event.State = "uncertain"
+			return team, false, errors.New("账号已移组，但原分组审计未完成，请管理员核对")
+		}
 	}
 	event.Message = fmt.Sprintf("账号 #%d 已从 %s 迁移至降智", account.ID, sourceName)
 	return team, true, nil

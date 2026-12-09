@@ -1,12 +1,17 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 )
 
-const publicMonitorCron = "0 8-20/2 * * *"
+// Public Pelican checks use the same daytime cadence for every public group:
+// every two hours on weekdays and every four hours on weekends.
+const publicMonitorCron = defaultDetectionCron
 
 func separatePublicSchedule(targetName string) bool {
 	return targetName == "codex-满血不降智" || targetName == "codex-不降智"
@@ -19,7 +24,13 @@ func publicMonitorSlot(started time.Time) bool {
 		return false
 	}
 	local := started.In(time.FixedZone("Asia/Shanghai", 8*3600))
-	return local.Hour() >= 8 && local.Hour() <= 20 && local.Hour()%2 == 0 && local.Minute() == 0
+	if local.Hour() < 8 || local.Hour() > 20 || local.Minute() != 0 {
+		return false
+	}
+	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday {
+		return local.Hour()%4 == 0
+	}
+	return local.Hour()%2 == 0
 }
 
 // Existing result IDs and stored JSON remain readable by older images. New ID
@@ -40,7 +51,8 @@ func (s *Store) resultPublishedLocked(result Result) bool {
 			return false
 		}
 	}
-	return publicMonitorSlot(result.StartedAt)
+	local := result.StartedAt.In(time.FixedZone("Asia/Shanghai", 8*3600))
+	return !result.StartedAt.IsZero() && local.Hour() >= 8 && local.Hour() <= 20 && local.Hour()%2 == 0 && local.Minute() == 0
 }
 
 func (s *Store) historyPublishedLocked(entry HistoryEntry) bool {
@@ -80,4 +92,29 @@ func (s *Store) normalizePublicHistory() bool {
 	}
 	s.state.History = history
 	return true
+}
+
+// One-time configuration change; old results and artifacts remain untouched.
+// Subsequent administrator schedule edits survive restarts.
+func (s *Store) applyPublicCadence() error {
+	marker := filepath.Join(s.dataDir, "public-cadence-weekday-weekend-v2")
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := slices.Clone(s.state.Targets)
+	for i := range s.state.Targets {
+		target := &s.state.Targets[i]
+		target.CronExpression = defaultDetectionCron
+		target.IntervalMinutes = 120
+		target.NextRunAt, _ = nextCronRun(defaultDetectionCron, time.Now().UTC())
+	}
+	if err := s.persistLocked(); err != nil {
+		s.state.Targets = previous
+		return err
+	}
+	return os.WriteFile(marker, []byte("applied\n"), 0600)
 }

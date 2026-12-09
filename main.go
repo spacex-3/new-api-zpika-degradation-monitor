@@ -141,8 +141,16 @@ func newApp(config appConfig) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	runner := NewRunner(store, config.ManxueBaseURL)
+	runner.probes, err = newAccountProber(runner)
+	if err != nil {
+		return nil, err
+	}
+	if err = store.applyPublicCadence(); err != nil {
+		return nil, err
+	}
 	return &App{
-		store: store, auth: auth, runner: NewRunner(store, config.ManxueBaseURL),
+		store: store, auth: auth, runner: runner,
 		allowedHost: config.AllowedHost, embedParentOrigins: embedParentOrigins,
 		static: http.FileServer(http.FS(staticFS)),
 	}, nil
@@ -236,6 +244,12 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/targets/{id}", a.auth.requireSession(a.deleteTarget))
 	mux.HandleFunc("POST /api/admin/targets/{id}/move", a.auth.requireSession(a.moveTarget))
 	mux.HandleFunc("POST /api/admin/targets/{id}/run", a.auth.requireSession(a.runTarget))
+	mux.HandleFunc("GET /api/admin/account-probes", a.auth.requireSession(a.probeStatus))
+	mux.HandleFunc("PUT /api/admin/account-probes", a.auth.requireSession(a.updateProbes))
+	mux.HandleFunc("POST /api/admin/account-probes/test", a.auth.requireSession(a.testProbes))
+	mux.HandleFunc("POST /api/admin/account-probes/run", a.auth.requireSession(a.runProbes))
+	mux.HandleFunc("POST /api/admin/account-probes/stop", a.auth.requireSession(a.stopProbes))
+	mux.HandleFunc("GET /api/admin/account-probes/rounds/{id}", a.auth.requireSession(a.probeRound))
 	mux.HandleFunc("GET /admin", a.serveAdmin)
 	mux.HandleFunc("GET /embed", a.serveEmbed)
 	mux.HandleFunc("GET /", a.serveIndex)
@@ -274,7 +288,7 @@ func (a *App) serveStaticFile(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	page := string(data)
-	for _, asset := range []string{"styles.css", "app.js", "admin.js"} {
+	for _, asset := range []string{"styles.css", "app.js", "admin.js", "probe-admin.js"} {
 		content, err := webFiles.ReadFile("web/" + asset)
 		if err != nil {
 			http.Error(w, "static asset unavailable", http.StatusInternalServerError)
@@ -539,6 +553,9 @@ func main() {
 		}
 	}()
 	<-ctx.Done()
+	if app.runner.probes != nil {
+		app.runner.probes.stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)

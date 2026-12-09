@@ -1,0 +1,477 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCandyBenchmarkContract(t *testing.T) {
+	for _, answer := range []string{"21", "答案是21个糖果。", "二十一颗糖果", "The answer is 21.", "**２１**", "最少取出21个", "至少21粒糖"} {
+		assert.True(t, candyCorrect(answer), answer)
+	}
+	for _, answer := range []string{"121", "21或22", "不是21", "21.5", "2 1", "2*1", "-21", "21\n22", "I think 21 but maybe 22", "", "答案是20"} {
+		assert.False(t, candyCorrect(answer), answer)
+	}
+}
+func probeStream(id int64, answer string) string {
+	return fmt.Sprintf("data: {\"type\":\"probe_start\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"mapped_model\":\"gpt-6.1-sol\"}\n\n", id) +
+		fmt.Sprintf("data: {\"type\":\"content\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"text\":%q}\n\n", id, answer) +
+		fmt.Sprintf("data: {\"type\":\"probe_complete\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"complete\":true,\"status\":\"completed\",\"upstream_status\":200,\"usage\":{\"output_tokens\":9}}\n\n", id)
+}
+func TestProbeSSEAndAuthentication(t *testing.T) {
+	good := probeStream(10, "21")
+	cases := []struct {
+		name, body, contentType string
+		http                    int
+		grade, category         string
+	}{
+		{"complete", good, "text/event-stream", 200, "pass", ""},
+		{"wrong", probeStream(10, "29"), "text/event-stream", 200, "incorrect", ""},
+		{"no terminal", strings.Split(good, "data: {\"type\":\"probe_complete\"")[0], "text/event-stream", 200, "unknown", "missing_completion"},
+		{"unframed terminal", strings.TrimRight(good, "\n"), "text/event-stream", 200, "unknown", "missing_completion"},
+		{"identity", probeStream(11, "21"), "text/event-stream", 200, "unknown", "identity_mismatch"},
+		{"html", "<html>21</html>", "text/html", 200, "unknown", "invalid_content_type"},
+		{"busy", `{"code":"busy"}`, "application/json", 409, "unknown", "busy"},
+		{"service", `{"code":"concurrency_unavailable"}`, "application/json", 503, "unknown", "concurrency_unavailable"},
+		{"expired", `{}`, "application/json", 401, "unknown", "gateway_error"},
+		{"failed", "data: {\"type\":\"probe_complete\",\"account_id\":10,\"requested_model\":\"gpt-6.1-sol\",\"complete\":false,\"status\":\"failed\",\"category\":\"upstream_auth\",\"upstream_status\":401}\n\n", "text/event-stream", 200, "unknown", "upstream_auth"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/v1/admin/accounts/10/quality-probe", r.URL.Path)
+				assert.Equal(t, "synthetic-admin-key", r.Header.Get("x-api-key"))
+				assert.Empty(t, r.Header.Get("Authorization"))
+				var body map[string]string
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				assert.Equal(t, map[string]string{"model_id": "gpt-6.1-sol", "prompt": candyPrompt, "reasoning_effort": "high"}, body)
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.http)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			c := &remediationClient{config: RemediationConfig{SubURL: server.URL, SubAdminKey: "synthetic-admin-key"}, http: server.Client()}
+			a := c.probe(context.Background(), 10, "gpt-6.1-sol", "high")
+			assert.Equal(t, tc.grade, a.Grade)
+			assert.Equal(t, tc.category, a.Category)
+			if tc.grade == "pass" {
+				require.NotNil(t, a.Usage)
+				assert.Nil(t, a.Usage.Input)
+				require.NotNil(t, a.Usage.Output)
+				assert.EqualValues(t, 9, *a.Usage.Output)
+			}
+		})
+	}
+}
+
+type probeFixture struct {
+	mu         sync.Mutex
+	server     *httptest.Server
+	accounts   map[int64]probeAccount
+	answers    map[int64][]string
+	calls      map[int64]int
+	recovering map[int64]bool
+	putCount   int
+	failedPUT  bool
+}
+
+func newProbeFixture(t *testing.T) *probeFixture {
+	f := &probeFixture{accounts: map[int64]probeAccount{}, answers: map[int64][]string{}, calls: map[int64]int{}, recovering: map[int64]bool{}}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		wrap := func(value any) { _ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": value}) }
+		if r.URL.Path == "/api/v1/auth/login" {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["username"] != "" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "recovery-session"})
+			} else {
+				wrap(map[string]string{"access_token": "sub-session"})
+			}
+			return
+		}
+		if r.URL.Path == "/api/v1/admin/groups/all" {
+			wrap([]subGroup{{ID: 15, Name: "team", Platform: "openai"}, {ID: 19, Name: "0刀team", Platform: "openai"}, {ID: 18, Name: "降智", Platform: "openai"}, {ID: 7, Name: "other", Platform: "openai"}})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/accounts/") {
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/accounts/%d", &id)
+			state := "healthy"
+			if f.recovering[id] {
+				state = "recovering"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"sub2api_account_id": id, "status": state})
+			return
+		}
+		if r.URL.Path == "/api/v1/admin/accounts" {
+			var group int64
+			_, _ = fmt.Sscan(r.URL.Query().Get("group"), &group)
+			list := []probeAccount{}
+			for _, a := range f.accounts {
+				if slices.Contains(a.GroupIDs, group) {
+					list = append(list, a)
+				}
+			}
+			wrap(map[string]any{"items": list, "total": len(list), "page_size": 100})
+			return
+		}
+		var id int64
+		_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/admin/accounts/%d", &id)
+		account, ok := f.accounts[id]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/quality-probe") {
+			index := f.calls[id]
+			f.calls[id]++
+			answer := "21"
+			if values := f.answers[id]; len(values) > 0 {
+				answer = values[min(index, len(values)-1)]
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if answer == "unknown" {
+				fmt.Fprintf(w, "data: {\"type\":\"probe_complete\",\"account_id\":%d,\"requested_model\":\"gpt-6.1-sol\",\"complete\":false,\"status\":\"failed\",\"category\":\"transport_error\"}\n\n", id)
+			} else {
+				fmt.Fprint(w, probeStream(id, answer))
+			}
+			return
+		}
+		if r.Method == http.MethodPut {
+			f.putCount++
+			if f.failedPUT {
+				w.WriteHeader(500)
+				return
+			}
+			var input struct {
+				Groups []int64 `json:"group_ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&input)
+			account.GroupIDs = input.Groups
+			f.accounts[id] = account
+		}
+		wrap(account)
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+func (f *probeFixture) add(id int64, plan string, groups ...int64) probeAccount {
+	a := probeAccount{subAccount: subAccount{ID: id, Name: fmt.Sprintf("synthetic-%d", id), Platform: "openai", GroupIDs: groups, Status: "active", Schedulable: true}, Type: "oauth"}
+	a.Credentials.Plan = plan
+	f.accounts[id] = a
+	return a
+}
+func probeHarness(t *testing.T) (*AccountProber, *probeFixture, *remediationClient, *recoveryClient, ProbeConfig) {
+	r := NewRunner(testStore(t), "")
+	p, err := newAccountProber(r)
+	require.NoError(t, err)
+	r.probes = p
+	p.delay = 0
+	f := newProbeFixture(t)
+	c := &remediationClient{config: RemediationConfig{SubURL: f.server.URL}, http: f.server.Client(), subToken: "sub-session"}
+	recovery := &recoveryClient{base: f.server.URL, token: "recovery-session", http: f.server.Client()}
+	cfg := defaultProbeConfig()
+	cfg.SourceGroups = []int64{15, 19}
+	cfg.DegradedGroup = 18
+	cfg.AutoMigrate = true
+	cfg.AutoRestore = true
+	cfg.RecoveryURL = f.server.URL
+	cfg.RecoveryUser = "test"
+	cfg.RecoveryPassword = "test"
+	return p, f, c, recovery, cfg
+}
+func TestProbeSkipsRecoveryAndPlanFilters(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	cases := []struct {
+		id     int64
+		plan   string
+		busy   bool
+		reason string
+	}{
+		{1, "business", true, "recovery_busy_or_unknown"}, {2, "plus", false, "plan_filtered"}, {3, "", false, "plan_unknown"},
+	}
+	for _, tc := range cases {
+		a := f.add(tc.id, tc.plan, 15)
+		f.recovering[tc.id] = tc.busy
+		record, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+		require.NoError(t, err)
+		assert.Equal(t, "skipped", record.Outcome)
+		assert.Equal(t, tc.reason, record.Reason)
+		assert.Zero(t, f.calls[tc.id])
+	}
+	assert.Zero(t, f.putCount)
+	cfg.Plans = nil
+	a := f.add(4, "plus", 15)
+	rec, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "pass", rec.Outcome)
+}
+func TestProbeWrongMixedMigrationAndRestore(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	a := f.add(1, "business", 15, 19, 7)
+	f.answers[1] = []string{"29", "29", "29"}
+	rec, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "confirmed_incorrect", rec.Outcome)
+	assert.Equal(t, "moved", rec.Action)
+	assert.Equal(t, 3, f.calls[1])
+	assert.ElementsMatch(t, []int64{7, 18}, f.accounts[1].GroupIDs)
+	var movement ProbeMovement
+	require.NoError(t, p.store.read("movements/1", &movement))
+	assert.ElementsMatch(t, []int64{15, 19, 7}, movement.Before)
+	// A fresh pass is certified twice before restoration, preserving all original groups.
+	f.answers[1] = []string{"21"}
+	f.calls[1] = 0
+	rec, err = p.inspect(context.Background(), c, recovery, cfg, "round_bb", f.accounts[1])
+	require.NoError(t, err)
+	assert.Equal(t, "restored", rec.Action)
+	assert.Equal(t, 2, f.calls[1])
+	assert.ElementsMatch(t, []int64{15, 19, 7}, f.accounts[1].GroupIDs)
+	assert.Equal(t, 2, f.putCount)
+	a = f.add(2, "business", 15)
+	f.answers[2] = []string{"29", "unknown", "unknown"}
+	rec, err = p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "mixed", rec.Outcome)
+	assert.Empty(t, rec.Action)
+	assert.Equal(t, 2, f.putCount)
+	// Existing degraded accounts have no guessed provenance.
+	a = f.add(3, "business", 18)
+	rec, err = p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
+	require.NoError(t, err)
+	assert.Equal(t, "skipped", rec.Action)
+	assert.Contains(t, rec.ActionMessage, "缺少可信")
+	assert.Equal(t, 2, f.putCount)
+}
+func TestProbeProtectsManualChangesAndUncertainWrites(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	a := f.add(1, "business", 18, 7)
+	require.NoError(t, p.store.write("movements/1", ProbeMovement{AccountID: 1, Before: []int64{15}, After: []int64{18}, State: "moved", DegradedGroup: 18}))
+	action, _ := p.move(context.Background(), c, recovery, cfg, "round_aa", a, true)
+	assert.Equal(t, "skipped", action)
+	assert.Zero(t, f.putCount)
+	a = f.add(2, "business", 15)
+	f.failedPUT = true
+	action, _ = p.move(context.Background(), c, recovery, cfg, "round_aa", a, false)
+	assert.Equal(t, "uncertain", action)
+	assert.Equal(t, 1, f.putCount)
+	f.failedPUT = false
+	action, _ = p.move(context.Background(), c, recovery, cfg, "round_bb", a, false)
+	assert.Equal(t, "skipped", action)
+	assert.Equal(t, 1, f.putCount, "uncertain writes cannot be replayed")
+	f.recovering[3] = true
+	a = f.add(3, "business", 15)
+	action, _ = p.move(context.Background(), c, recovery, cfg, "round_cc", a, false)
+	assert.Equal(t, "skipped", action)
+	assert.Equal(t, 1, f.putCount)
+}
+func TestProbeEncryptedStoreRestartAndPublicHistory(t *testing.T) {
+	p, _, _, _, cfg := probeHarness(t)
+	// Public historical results retain their old meaning, including weekends.
+	target, err := p.runner.store.AddTarget(TargetInput{Name: "codex-不降智", Benchmark: "pelican", Model: "gpt-6.1-sol", ReasoningEffort: "high", CronExpression: "*/10 8-19 * * *; 0 20 * * *", RetainCount: 6, APIKey: "synthetic", Enabled: true})
+	require.NoError(t, err)
+	at, _ := time.Parse(time.RFC3339, "2026-12-05T10:00:00+08:00")
+	for i := range 6 {
+		require.NoError(t, p.runner.store.AddResult(Result{ID: fmt.Sprintf("result_history_%d", i), TargetID: target.ID, TargetName: target.Name, Status: "succeeded", StartedAt: at.Add(time.Duration(i) * 2 * time.Hour), FinishedAt: at.Add(time.Duration(i)*2*time.Hour + time.Minute)}, "<html>history</html>"))
+	}
+	before := p.runner.store.PublicState(nil)
+	require.NoError(t, p.store.write("rounds/round_aa/summary", ProbeRound{ID: "round_aa", State: "running", StartedAt: time.Now(), Counts: map[string]int{}}))
+	require.NoError(t, p.store.write("rounds/round_aa/1", ProbeRecord{AccountID: 1, Name: "private-account-name"}))
+	cfg.RecoveryURL = "https://recovery.example.invalid"
+	require.NoError(t, p.store.setConfig(cfg))
+	raw, err := os.ReadFile(filepath.Join(p.store.dir, "config.enc"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), cfg.RecoveryURL)
+	assert.NotContains(t, string(raw), cfg.RecoveryPassword)
+	require.NoError(t, p.runner.store.applyPublicCadence())
+	reopened, err := NewStore(p.runner.store.dataDir, p.runner.store.key)
+	require.NoError(t, err)
+	after := reopened.PublicState(nil)
+	assert.Equal(t, before["results"], after["results"])
+	assert.Equal(t, before["history"], after["history"])
+	newStore, err := newProbeStore(reopened)
+	require.NoError(t, err)
+	var round ProbeRound
+	require.NoError(t, newStore.read("rounds/round_aa/summary", &round))
+	assert.Equal(t, "interrupted", round.State)
+	assert.Equal(t, defaultDetectionCron, reopened.state.Targets[0].CronExpression)
+	publicJSON, err := json.Marshal(after)
+	require.NoError(t, err)
+	assert.NotContains(t, string(publicJSON), "private-account-name")
+	assert.NotContains(t, string(publicJSON), "round_aa")
+	// A later administrator edit is not reset at every restart.
+	reopened.state.Targets[0].CronExpression = "0 12 * * *"
+	require.NoError(t, reopened.persistLocked())
+	require.NoError(t, reopened.applyPublicCadence())
+	assert.Equal(t, "0 12 * * *", reopened.state.Targets[0].CronExpression)
+}
+func TestProbeDiscoveryDeduplicatesAndCron(t *testing.T) {
+	_, f, c, _, cfg := probeHarness(t)
+	f.add(1, "business", 15, 19)
+	f.add(2, "business", 18)
+	accounts, err := c.probeAccounts(context.Background(), []int64{15, 19, 18})
+	require.NoError(t, err)
+	assert.Len(t, accounts, 2)
+	after, _ := time.Parse(time.RFC3339, "2026-12-11T20:00:00+08:00")
+	next, err := nextCronRun(cfg.Cron, after)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-12-14T08:00:00+08:00", next.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format(time.RFC3339))
+	weekend, _ := time.Parse(time.RFC3339, "2026-12-12T10:00:00+08:00")
+	assert.False(t, publicMonitorSlot(weekend))
+	assert.True(t, publicMonitorSlot(weekend.Add(2*time.Hour)))
+}
+func TestProbeAdminRoutesAndAssetPrivacy(t *testing.T) {
+	p, _, _, _, cfg := probeHarness(t)
+	cfg.RecoveryURL = "https://recovery.example.invalid"
+	require.NoError(t, p.store.setConfig(cfg))
+	hash := sha256.Sum256([]byte("test-admin"))
+	auth, err := NewAuth(hex.EncodeToString(hash[:]), make([]byte, 32), "https://monitor.example.invalid", false)
+	require.NoError(t, err)
+	app := &App{store: p.runner.store, runner: p.runner, auth: auth}
+	for _, path := range []string{"/api/admin/account-probes", "/api/admin/account-probes/rounds/round_aa"} {
+		response := httptest.NewRecorder()
+		app.routes().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+		assert.Equal(t, 401, response.Code)
+	}
+	response := httptest.NewRecorder()
+	app.probeStatus(response, httptest.NewRequest("GET", "/", nil))
+	assert.Equal(t, 200, response.Code)
+	assert.NotContains(t, response.Body.String(), cfg.RecoveryURL)
+	assert.NotContains(t, response.Body.String(), `"recovery_password"`)
+	response = httptest.NewRecorder()
+	app.serveAdmin(response, httptest.NewRequest("GET", "/admin", nil))
+	assert.Equal(t, 200, response.Code)
+	assert.Contains(t, response.Body.String(), "/assets/probe-admin.js?v=")
+	assert.NotContains(t, response.Body.String(), "{{probe-admin.js}}")
+	session := httptest.NewRecorder()
+	claims, err := auth.issueSession(session)
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/api/admin/account-probes/run", strings.NewReader("{}"))
+	req.AddCookie(session.Result().Cookies()[0])
+	req.Header.Set("Origin", "https://monitor.example.invalid")
+	response = httptest.NewRecorder()
+	app.routes().ServeHTTP(response, req)
+	assert.Equal(t, 403, response.Code, "a session alone must not authorize a mutation")
+	_ = claims
+}
+
+func TestProbeBatchConcurrencyAndNoOverlappingRounds(t *testing.T) {
+	p, f, _, _, cfg := probeHarness(t)
+	cfg.Concurrency = 3
+	cfg.AutoMigrate = false
+	cfg.AutoRestore = false
+	p.store.config = cfg
+	credentialJSON, err := json.Marshal(RemediationConfig{SubURL: f.server.URL, SubEmail: "test@example.invalid", SubPassword: "synthetic"})
+	require.NoError(t, err)
+	sealed, err := p.runner.store.seal("settings:remediation", string(credentialJSON))
+	require.NoError(t, err)
+	p.runner.store.state.Settings.EncryptedRemediation = sealed
+	for id := int64(1); id <= 8; id++ {
+		f.add(id, "business", 15)
+	}
+	original := f.server.Config.Handler
+	started := make(chan int64, 8)
+	release := make(chan struct{}, 8)
+	var mu sync.Mutex
+	active, peak := 0, 0
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/quality-probe") {
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/admin/accounts/%d/quality-probe", &id)
+			mu.Lock()
+			active++
+			peak = max(peak, active)
+			mu.Unlock()
+			started <- id
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			defer func() { mu.Lock(); active--; mu.Unlock() }()
+		}
+		original.ServeHTTP(w, r)
+	})
+	id, err := p.start(context.Background(), false)
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	for _, count := range []int{3, 3, 2} {
+		for range count {
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("batch did not reach its work slots")
+			}
+		}
+		_, err = p.start(context.Background(), false)
+		assert.ErrorContains(t, err, "上一轮")
+		for range count {
+			release <- struct{}{}
+		}
+	}
+	require.Eventually(t, func() bool { return p.status() == "" }, 5*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	assert.Equal(t, 3, peak)
+	assert.Zero(t, active)
+	mu.Unlock()
+	var round ProbeRound
+	require.NoError(t, p.store.read("rounds/"+id+"/summary", &round))
+	assert.Equal(t, "completed", round.State)
+	assert.Equal(t, 8, round.Completed)
+	assert.Equal(t, 8, round.Counts["pass"])
+	f.mu.Lock()
+	for accountID, calls := range f.calls {
+		assert.Equal(t, 1, calls, "account %d", accountID)
+	}
+	f.mu.Unlock()
+}
+
+func TestProbeMissedSlotAndBusySlotAreNotReplayed(t *testing.T) {
+	p, _, _, _, cfg := probeHarness(t)
+	now, _ := time.Parse(time.RFC3339, "2026-12-10T22:30:00+08:00")
+	cfg.Enabled = true
+	cfg.NextRunAt = now.Add(-time.Hour)
+	p.store.config = cfg
+	claimed, err := p.store.claim(now, false)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	assert.True(t, p.store.Config().NextRunAt.After(now))
+	assert.Equal(t, now, p.store.Config().LastSkippedAt)
+	p.store.config.NextRunAt = now
+	claimed, err = p.store.claim(now, true)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	claimed, err = p.store.claim(now, false)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+}
+
+func TestExternalMigrationJournalCanRestoreButCannotReplay(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	a := f.add(1, "business", 15, 7)
+	event := RemediationEvent{AccountID: 1, ResultID: "public_evidence"}
+	require.NoError(t, p.trackExternalMove(context.Background(), c, event, a.GroupIDs, []int64{18, 7}, 18))
+	require.Error(t, p.trackExternalMove(context.Background(), c, event, a.GroupIDs, []int64{18, 7}, 18))
+	f.accounts[1] = func() probeAccount { b := a; b.GroupIDs = []int64{18, 7}; return b }()
+	require.NoError(t, p.finishExternalMove(1, "moved"))
+	action, _ := p.move(context.Background(), c, recovery, cfg, "round_aa", f.accounts[1], true)
+	assert.Equal(t, "restored", action)
+	assert.ElementsMatch(t, []int64{15, 7}, f.accounts[1].GroupIDs)
+}

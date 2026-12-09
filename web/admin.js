@@ -46,6 +46,7 @@ async function bootstrap() {
     await loadState()
     await loadRemediation()
     loadSubReportForm()
+    if (typeof loadProbeSettings === 'function') await loadProbeSettings()
   } catch {
     setAuthenticated(false)
   }
@@ -58,6 +59,7 @@ async function loadState() {
     renderFailures()
     renderRemediations()
     renderSubReportStatus()
+    if (typeof loadProbeStatus === 'function') await loadProbeStatus()
     const status = document.querySelector('#base-url-status')
     status.textContent = adminState.data.base_url_configured ? '已加密保存。重新填写可替换当前地址。' : '尚未配置。'
     const barkStatus = document.querySelector('#bark-status')
@@ -99,7 +101,7 @@ async function loadRemediation() {
   document.querySelector('#remediation-full-token').value = data.full_token_name
   document.querySelector('#remediation-normal-token').value = data.normal_token_name
   document.querySelector('#remediation-new-user-id').value = data.new_user_id || ''
-  document.querySelector('#remediation-status').textContent = `${data.enabled ? '已开启' : '已关闭'}。仅处理两个指定分组中经过 #23 sub2api_pro 的请求；${data.configured ? '管理凭据已加密保存。' : '请先填写并保存管理凭据。'}`
+  document.querySelector('#remediation-status').textContent = `${data.enabled ? '已开启' : '已关闭'}。仅处理两个指定分组中经过 #23 sub2api_pro 或 #143 sub2api_pro_0 刀的请求；${data.configured ? '管理凭据已加密保存。' : '请先填写并保存管理凭据。'}`
 }
 
 function renderRemediations() {
@@ -171,6 +173,7 @@ document.querySelector('#remediation-form').addEventListener('submit', async (ev
     sub_url: document.querySelector('#remediation-sub-url').value,
     sub_email: document.querySelector('#remediation-sub-email').value,
     sub_password: document.querySelector('#remediation-sub-password').value,
+    sub_admin_key: document.querySelector('#remediation-sub-admin-key').value,
     new_url: document.querySelector('#remediation-new-url').value,
     new_token: document.querySelector('#remediation-new-token').value,
     new_user_id: Number(document.querySelector('#remediation-new-user-id').value),
@@ -180,7 +183,7 @@ document.querySelector('#remediation-form').addEventListener('submit', async (ev
   }
   try {
     await request('/api/admin/remediation', { method: 'PUT', body: JSON.stringify(payload) })
-    for (const field of ['sub-url', 'sub-email', 'sub-password', 'new-url', 'new-token']) document.querySelector(`#remediation-${field}`).value = ''
+    for (const field of ['sub-url', 'sub-email', 'sub-password', 'sub-admin-key', 'new-url', 'new-token']) document.querySelector(`#remediation-${field}`).value = ''
     feedback.textContent = '设置已加密保存。可测试管理连接；测试不会迁移账号或启动检测。'
     await loadRemediation()
   } catch (error) { feedback.textContent = error.message }
@@ -356,6 +359,7 @@ document.querySelector('#login-form').addEventListener('submit', async (event) =
     await loadState()
     await loadRemediation()
     loadSubReportForm()
+    if (typeof loadProbeSettings === 'function') await loadProbeSettings()
   } catch (error) { errorElement.textContent = error.message }
 })
 

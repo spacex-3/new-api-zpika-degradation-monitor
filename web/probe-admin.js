@@ -1,0 +1,115 @@
+const probeView = { config: null, groups: [], round: '', page: 1 }
+const probeLabels = {
+  pass: '通过', confirmed_incorrect: '确认降智', mixed: '复测混合', unknown: '未知', skipped: '跳过',
+  pending: '等待/检测中', not_tested: '未完成（下轮重新评估）', running: '检测中', completed: '已完成',
+  failed: '失败', interrupted: '已中断', moved: '已移至降智', restored: '已恢复', uncertain: '写入未确认',
+  incorrect: '错答', none: '无需通知', sent: '已发送',
+  plan_filtered: '套餐不在检测范围', plan_unknown: '套餐未知', account_unavailable: '账号不可调度',
+  account_expired: '账号到期', rate_limited: '限流中', account_cooling: '冷却中', group_changed: '来源组已变化',
+  recovery_busy_or_unknown: '恢复中或恢复状态未知，本轮跳过', recovery_status_unavailable: '恢复状态读取失败',
+  busy: '账号忙碌', unsupported_account: '账号类型不支持', account_changed: '账号配置已变化',
+}
+function probeLabel(value) { return probeLabels[value] || value || '' }
+function probeNode(tag, text) { const node = document.createElement(tag); node.textContent = text; return node }
+function probeGroupChoices(config) {
+  const sources = document.querySelector('#probe-sources')
+  const destination = document.querySelector('#probe-degraded')
+  sources.replaceChildren(); destination.replaceChildren(new Option('请选择降智组', ''))
+  const groups = probeView.groups.length ? probeView.groups : [...new Set([...(config.source_groups || []), config.degraded_group].filter(Boolean))].map(id => ({ id, name: `分组 #${id}` }))
+  for (const group of groups) {
+    const label = `${group.name} (#${group.id})`
+    sources.add(new Option(label, group.id, false, (config.source_groups || []).includes(group.id)))
+    destination.add(new Option(label, group.id, false, config.degraded_group === group.id))
+  }
+}
+async function loadProbeSettings() {
+  const data = await request('/api/admin/account-probes')
+  const c = data.config; probeView.config = c
+  const values = { cron: c.cron_expression, model: c.model, effort: c.reasoning_effort, concurrency: c.concurrency, retain: c.retain_days, 'restore-passes': c.restore_passes, plans: (c.plans || []).join(',') }
+  for (const [key, value] of Object.entries(values)) document.querySelector(`#probe-${key}`).value = value
+  const checks = { enabled: c.enabled, migrate: c.auto_migrate, 'test-degraded': c.test_degraded, restore: c.auto_restore, 'notify-all': c.notify_all }
+  for (const [key, value] of Object.entries(checks)) document.querySelector(`#probe-${key}`).checked = value
+  document.querySelector('#probe-plan-mode').value = !c.plans?.length ? 'all' : c.plans.length === 1 && c.plans[0] === 'business' ? 'business' : 'custom'
+  probeGroupChoices(c); renderProbeStatus(data)
+}
+async function loadProbeStatus() {
+  const data = await request('/api/admin/account-probes'); renderProbeStatus(data)
+}
+function renderProbeStatus(data) {
+  document.querySelector('#probe-status').textContent = `${data.active ? `运行中 ${data.active}` : '当前空闲'} · 下次 ${formatDate(data.config.next_run_at)} · 恢复服务${data.recovery_configured ? '已配置' : '未配置'}${data.config.last_skipped_at?.startsWith('0001') ? '' : ` · 上轮未结束跳过 ${formatDate(data.config.last_skipped_at)}`}`
+  document.querySelector('#probe-run').disabled = Boolean(data.active)
+  document.querySelector('#probe-stop').disabled = !data.active
+  const list = document.querySelector('#probe-rounds'); list.replaceChildren()
+  for (const round of data.rounds || []) {
+    const item = probeNode('article', ''); item.className = 'failure-item'
+    item.append(probeNode('strong', `${formatDate(round.started_at)} · ${probeLabel(round.state)} · ${round.completed}/${round.total}`))
+    item.append(probeNode('p', Object.entries(round.counts || {}).map(([key, count]) => `${probeLabel(key)} ${count}`).join(' · ')))
+    if (round.message) item.append(probeNode('p', round.message))
+    item.append(probeNode('small', `Bark：${probeLabel(round.notification)}`))
+    const button = probeNode('button', '查看账号与原始回答'); button.type = 'button'; button.className = 'button secondary'
+    button.addEventListener('click', () => showProbeRound(round.id, 1).catch(error => toast(error.message)))
+    item.append(button); list.append(item)
+  }
+}
+async function showProbeRound(id, page) {
+  const data = await request(`/api/admin/account-probes/rounds/${encodeURIComponent(id)}?page=${page}`)
+  probeView.round = id; probeView.page = page
+  const panel = document.querySelector('#probe-details'); panel.hidden = false; panel.replaceChildren()
+  panel.append(probeNode('h3', `${formatDate(data.round.started_at)} · 第 ${page} 页`))
+  for (const record of data.items) {
+    const item = probeNode('details', ''); item.className = 'failure-item'
+    item.append(probeNode('summary', `${record.name || '账号'} #${record.account_id} · ${record.plan || '套餐未知'} · ${probeLabel(record.outcome)} · ${probeLabel(record.action)}`))
+    item.append(probeNode('p', `${probeLabel(record.reason)} ${record.action_message || ''}`))
+    for (const [index, attempt] of (record.attempts || []).entries()) {
+      item.append(probeNode('p', `第 ${index + 1} 次 · ${probeLabel(attempt.grade)} · ${attempt.complete ? '完整' : '不完整'} · ${attempt.duration_ms / 1000}s · 输出 token ${attempt.usage?.output_tokens ?? '未知'} · ${attempt.category || ''} · HTTP ${attempt.http_status || '未知'} / 上游 ${attempt.upstream_status || '未知'}`))
+      const answer = probeNode('pre', attempt.answer || '未取得答案'); answer.style.whiteSpace = 'pre-wrap'; answer.style.maxHeight = '240px'; answer.style.overflow = 'auto'; item.append(answer)
+    }
+    panel.append(item)
+  }
+  for (const [label, target, disabled] of [['上一页', page - 1, page <= 1], ['下一页', page + 1, page * 50 >= data.round.total]]) {
+    const button = probeNode('button', label); button.type = 'button'; button.className = 'button secondary'; button.disabled = disabled
+    button.addEventListener('click', () => showProbeRound(id, target).catch(error => toast(error.message))); panel.append(button)
+  }
+}
+document.querySelector('#probe-form').addEventListener('submit', async event => {
+  event.preventDefault()
+  const mode = document.querySelector('#probe-plan-mode').value
+  const value = id => document.querySelector(`#probe-${id}`).value
+  const checked = id => document.querySelector(`#probe-${id}`).checked
+  try {
+    await request('/api/admin/account-probes', { method: 'PUT', body: JSON.stringify({
+      enabled: checked('enabled'), auto_migrate: checked('migrate'), test_degraded: checked('test-degraded'), auto_restore: checked('restore'), restore_passes: Number(value('restore-passes')),
+      source_groups: [...document.querySelector('#probe-sources').selectedOptions].map(option => Number(option.value)), degraded_group: Number(value('degraded')),
+      plans: mode === 'all' ? [] : mode === 'business' ? ['business'] : value('plans').split(/[,，]/).map(x => x.trim()).filter(Boolean),
+      cron_expression: value('cron'), model: value('model'), reasoning_effort: value('effort'), concurrency: Number(value('concurrency')), retain_days: Number(value('retain')), notify_all: checked('notify-all'),
+      recovery_url: value('recovery-url'), recovery_user: value('recovery-user'), recovery_password: value('recovery-password'), admin_token: value('admin-token'),
+    }) })
+    for (const id of ['recovery-url', 'recovery-user', 'recovery-password', 'admin-token']) document.querySelector(`#probe-${id}`).value = ''
+    await loadProbeSettings(); toast('账号检测设置已保存')
+  } catch (error) { document.querySelector('#probe-feedback').textContent = error.message }
+})
+document.querySelector('#probe-test').addEventListener('click', async () => {
+  const button = document.querySelector('#probe-test'); button.disabled = true
+  try {
+    const data = await request('/api/admin/account-probes/test', { method: 'POST', body: '{}' })
+    const c = { source_groups: [...document.querySelector('#probe-sources').selectedOptions].map(x => Number(x.value)), degraded_group: Number(document.querySelector('#probe-degraded').value) }
+    probeView.groups = data.groups
+    if (!c.source_groups.length) c.source_groups = data.groups.filter(g => ['team', '0刀team'].includes(g.name)).map(g => g.id)
+    if (!c.degraded_group) c.degraded_group = data.groups.find(g => g.name === '降智')?.id
+    probeGroupChoices(c); document.querySelector('#probe-feedback').textContent = data.message
+  } catch (error) { document.querySelector('#probe-feedback').textContent = error.message } finally { button.disabled = false }
+})
+for (const action of ['run', 'stop']) document.querySelector(`#probe-${action}`).addEventListener('click', async () => {
+  if (action === 'run' && !confirm('按已保存配置检测全部所选账号；若已启用自动移组/恢复，会执行分组修改。继续？')) return
+  try { await request(`/api/admin/account-probes/${action}`, { method: 'POST', body: '{}' }); await loadProbeStatus() } catch (error) { toast(error.message) }
+})
+document.querySelector('#probe-refresh').addEventListener('click', async () => {
+  try { await loadProbeStatus(); if (probeView.round) await showProbeRound(probeView.round, probeView.page); startAutoRefresh() } catch (error) { toast(error.message) }
+})
+
+document.querySelector('#probe-single').addEventListener('click', async () => {
+  const accountID = Number(document.querySelector('#probe-single-id').value)
+  if (!Number.isSafeInteger(accountID) || accountID <= 0) return toast('请填写有效账号 ID')
+  if (!confirm('按已保存策略检测此账号，启用的自动移组/恢复同样生效。继续？')) return
+  try { await request('/api/admin/account-probes/run', { method: 'POST', body: JSON.stringify({ account_id: accountID }) }); await loadProbeStatus() } catch (error) { toast(error.message) }
+})

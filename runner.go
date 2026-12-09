@@ -29,6 +29,7 @@ type Runner struct {
 	running       map[string]bool
 	remediationMu sync.Mutex
 	reportMu      sync.Mutex
+	probes        *AccountProber
 }
 
 type testCreateResponse struct {
@@ -136,6 +137,11 @@ func (r *Runner) StartScheduler(ctx context.Context) {
 		for {
 			r.scheduleDue()
 			r.scheduleSubReport(ctx)
+			if r.probes != nil {
+				if _, err := r.probes.start(ctx, true); err != nil {
+					slog.Warn("account probe schedule failed")
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return

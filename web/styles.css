@@ -503,3 +503,12 @@ dialog::backdrop { background: rgba(5, 10, 12, .62); backdrop-filter: blur(2px);
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
 }
+
+/* Account probe controls reuse the administrator form and theme tokens. */
+#probe-sources { height: auto; min-height: 140px; }
+#probe-form .notification-actions { flex-wrap: wrap; align-items: end; margin-top: 14px; }
+#probe-form .notification-actions .button { white-space: nowrap; flex: 0 0 auto; }
+#probe-form .notification-actions .field { flex: 0 1 160px; }
+#probe-feedback, #probe-status { margin-top: 12px; overflow-wrap: anywhere; }
+#probe-rounds, #probe-details { margin-top: 16px; }
+#probe-details summary { cursor: pointer; overflow-wrap: anywhere; }
