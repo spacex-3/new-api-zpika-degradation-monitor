@@ -193,8 +193,8 @@ func (p *ProbeStore) setConfig(input ProbeConfig) error {
 	if len(input.RecoveryUser) > 254 || len(input.RecoveryPassword) > 4096 {
 		return errors.New("恢复服务凭据过长")
 	}
-	if input.Concurrency < 1 || input.Concurrency > 10 || input.RestorePasses < 1 || input.RestorePasses > 3 || input.RetainDays < 1 || input.RetainDays > 30 {
-		return errors.New("并发 1–10，恢复通过次数 1–3，保留 1–30 天")
+	if input.Concurrency < 1 || input.Concurrency > 20 || input.RestorePasses < 1 || input.RestorePasses > 3 || input.RetainDays < 1 || input.RetainDays > 30 {
+		return errors.New("并发 1–20，恢复通过次数 1–3，保留 1–30 天")
 	}
 	if !probeModelPattern.MatchString(input.Model) || !slices.Contains([]string{"low", "medium", "high", "xhigh"}, input.Effort) {
 		return errors.New("模型或推理强度无效")

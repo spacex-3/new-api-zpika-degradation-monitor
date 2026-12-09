@@ -375,7 +375,7 @@ func TestProbeAdminRoutesAndAssetPrivacy(t *testing.T) {
 
 func TestProbeBatchConcurrencyAndNoOverlappingRounds(t *testing.T) {
 	p, f, _, _, cfg := probeHarness(t)
-	cfg.Concurrency = 3
+	cfg.Concurrency = 20
 	cfg.AutoMigrate = false
 	cfg.AutoRestore = false
 	p.store.config = cfg
@@ -384,12 +384,12 @@ func TestProbeBatchConcurrencyAndNoOverlappingRounds(t *testing.T) {
 	sealed, err := p.runner.store.seal("settings:remediation", string(credentialJSON))
 	require.NoError(t, err)
 	p.runner.store.state.Settings.EncryptedRemediation = sealed
-	for id := int64(1); id <= 8; id++ {
+	for id := int64(1); id <= 41; id++ {
 		f.add(id, "business", 15)
 	}
 	original := f.server.Config.Handler
-	started := make(chan int64, 8)
-	release := make(chan struct{}, 8)
+	started := make(chan int64, 41)
+	release := make(chan struct{}, 41)
 	var mu sync.Mutex
 	active, peak := 0, 0
 	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -412,7 +412,7 @@ func TestProbeBatchConcurrencyAndNoOverlappingRounds(t *testing.T) {
 	id, err := p.start(context.Background(), false)
 	require.NoError(t, err)
 	require.NotEmpty(t, id)
-	for _, count := range []int{3, 3, 2} {
+	for _, count := range []int{20, 20, 1} {
 		for range count {
 			select {
 			case <-started:
@@ -428,14 +428,14 @@ func TestProbeBatchConcurrencyAndNoOverlappingRounds(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return p.status() == "" }, 5*time.Second, 10*time.Millisecond)
 	mu.Lock()
-	assert.Equal(t, 3, peak)
+	assert.Equal(t, 20, peak)
 	assert.Zero(t, active)
 	mu.Unlock()
 	var round ProbeRound
 	require.NoError(t, p.store.read("rounds/"+id+"/summary", &round))
 	assert.Equal(t, "completed", round.State)
-	assert.Equal(t, 8, round.Completed)
-	assert.Equal(t, 8, round.Counts["pass"])
+	assert.Equal(t, 41, round.Completed)
+	assert.Equal(t, 41, round.Counts["pass"])
 	f.mu.Lock()
 	for accountID, calls := range f.calls {
 		assert.Equal(t, 1, calls, "account %d", accountID)

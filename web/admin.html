@@ -119,7 +119,7 @@
               <label class="field wide"><span>Cron（北京时间）</span><input id="probe-cron" value="0 8-20 * * 1-5" required /><small>默认周一至周五 08:00–20:00 每小时一轮；上轮未结束不叠加。</small></label>
               <label class="field"><span>模型</span><input id="probe-model" value="gpt-6.1-sol" required maxlength="128" /></label>
               <label class="field"><span>推理强度</span><select id="probe-effort"><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option></select></label>
-              <label class="field"><span>每批并发账号数</span><input id="probe-concurrency" type="number" min="1" max="10" value="10" required /></label>
+              <label class="field"><span>每批并发账号数</span><input id="probe-concurrency" type="number" min="1" max="20" value="10" required /></label>
               <label class="field"><span>内部结果保留天数</span><input id="probe-retain" type="number" min="1" max="30" value="7" required /></label>
               <label class="field"><span>来源分组（可多选）</span><select id="probe-sources" multiple size="5" aria-label="来源分组"></select><small>先保存管理连接，再点击下方“读取连接与分组”。</small></label>
               <label class="field"><span>降智目标分组</span><select id="probe-degraded" required><option value="">请读取分组</option></select></label>
