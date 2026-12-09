@@ -31,15 +31,20 @@ type RemediationConfig struct {
 }
 
 type RemediationEvent struct {
-	ResultID   string    `json:"result_id"`
-	TargetName string    `json:"target_name"`
-	LogID      int64     `json:"log_id,omitempty"`
-	UsageID    int64     `json:"usage_id,omitempty"`
-	AccountID  int64     `json:"account_id,omitempty"`
-	RecheckID  string    `json:"recheck_id,omitempty"`
-	State      string    `json:"state"`
-	Message    string    `json:"message"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ResultID   string `json:"result_id"`
+	TargetName string `json:"target_name"`
+	LogID      int64  `json:"log_id,omitempty"`
+	UsageID    int64  `json:"usage_id,omitempty"`
+	AccountID  int64  `json:"account_id,omitempty"`
+	// Notification-only context stays out of persisted state and API responses.
+	AccountName string    `json:"-"`
+	ChannelID   int64     `json:"-"`
+	ChannelName string    `json:"-"`
+	SourceGroup string    `json:"-"`
+	RecheckID   string    `json:"recheck_id,omitempty"`
+	State       string    `json:"state"`
+	Message     string    `json:"message"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func (s *Store) RemediationConfig() (RemediationConfig, error) {
@@ -366,6 +371,7 @@ func (c *remediationClient) matchSub(ctx context.Context, log newUsage, team int
 }
 
 type subAccount struct {
+	Name                   string     `json:"name"`
 	ID                     int64      `json:"id"`
 	Platform               string     `json:"platform"`
 	GroupIDs               []int64    `json:"group_ids"`
@@ -453,6 +459,26 @@ func degradedQuality(quality string) bool {
 	return quality == "degraded" || quality == "suspicious" || quality == "incorrect"
 }
 
+func remediationNotification(result Result, event RemediationEvent) string {
+	body := "分组：" + result.TargetName
+	if event.AccountID > 0 {
+		name := event.AccountName
+		if name == "" {
+			name = "未命名"
+		}
+		body += fmt.Sprintf("\n账号：%s（ID #%d）", name, event.AccountID)
+	} else {
+		body += "\n账号：未能唯一确认，请查看下方原因"
+	}
+	if event.SourceGroup != "" {
+		body += "\n来源分组：" + event.SourceGroup
+	}
+	if event.ChannelID > 0 {
+		body += fmt.Sprintf("\n渠道：#%d %s", event.ChannelID, event.ChannelName)
+	}
+	return body + "\n" + event.Message
+}
+
 func (r *Runner) remediate(ctx context.Context, result Result) {
 	if result.Status != "succeeded" || !degradedQuality(result.Quality) || (result.TargetName != "codex-满血不降智" && result.TargetName != "codex-不降智") {
 		return
@@ -481,6 +507,11 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 		if event.State != "uncertain" {
 			event.State = "skipped"
 		}
+	}
+	// The first degradation alert waits for correlation, so it can name the
+	// actual account. It is sent before the immediate group recheck.
+	if err := r.notify("检测到疑似降智", remediationNotification(result, event)); err != nil {
+		slog.Warn("remediation detection bark failed", "result_id", result.ID)
 	}
 	if migrated {
 		event.State = "rechecking"
@@ -521,11 +552,7 @@ func (r *Runner) remediate(ctx context.Context, result Result) {
 	if err := r.store.saveRemediation(event, false); err != nil {
 		slog.Error("remediation audit save failed", "result_id", result.ID)
 	}
-	body := result.TargetName + "：" + event.Message
-	if event.AccountID > 0 {
-		body = fmt.Sprintf("%s\n账号 #%d\n%s", result.TargetName, event.AccountID, event.Message)
-	}
-	if err := r.notify("降智自动处理结果", body); err != nil {
+	if err := r.notify("降智自动处理结果", remediationNotification(result, event)); err != nil {
 		slog.Warn("remediation bark failed", "result_id", result.ID)
 	}
 }
@@ -544,6 +571,8 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 		return team, false, err
 	}
 	event.LogID = log.ID
+	event.ChannelID = log.Channel
+	event.ChannelName = log.ChannelName
 	sourceName, source := "team", team
 	switch {
 	case log.Channel == 23 && log.ChannelName == "sub2api_pro":
@@ -556,6 +585,7 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 	default:
 		return team, false, fmt.Errorf("实际请求使用渠道 #%d，未命中允许的 #23 sub2api_pro 或 #143 sub2api_pro_0 刀，未执行迁移", log.Channel)
 	}
+	event.SourceGroup = sourceName
 	usage, err := c.matchSub(ctx, log, source)
 	if err != nil {
 		return team, false, err
@@ -566,6 +596,11 @@ func (r *Runner) migrateAccount(ctx context.Context, c *remediationClient, resul
 	if err != nil {
 		return team, false, err
 	}
+	name := strings.Join(strings.Fields(account.Name), " ")
+	if runes := []rune(name); len(runes) > 100 {
+		name = string(runes[:100]) + "…"
+	}
+	event.AccountName = sanitizeFailureDetail(name, c.config.SubPassword, c.config.NewToken, c.config.SubURL, c.config.NewURL)
 	if !slices.Contains(account.GroupIDs, source) || slices.Contains(account.GroupIDs, degraded) {
 		return team, false, fmt.Errorf("账号当前已不在 %s 或已属于降智分组，未执行迁移", sourceName)
 	}

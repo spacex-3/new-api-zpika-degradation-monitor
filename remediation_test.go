@@ -134,6 +134,8 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 		message        string
 	}{
 		{"migrates and verifies group", "ok", 1, 2, "分组复检正常"},
+		{"unnamed account retains ID", "unnamed", 1, 2, "分组复检正常"},
+		{"account name redacts secrets", "sensitive-name", 1, 2, "分组复检正常"},
 		{"other channel is untouched", "channel", 0, 1, "未命中允许的 #23"},
 		{"zero-cost team migrates and rechecks", "zero-team", 1, 2, "已从 0刀team 迁移至降智"},
 		{"zero-cost normal target migrates", "zero-team-normal", 1, 2, "已从 0刀team 迁移至降智"},
@@ -264,7 +266,14 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 							return
 						}
 					}
-					writeJSON(w, 200, map[string]any{"code": 0, "data": subAccount{ID: 99, Platform: "openai", GroupIDs: groups, Status: "active", Schedulable: true}})
+					name := "team-account-test"
+					if tc.mode == "unnamed" {
+						name = ""
+					}
+					if tc.mode == "sensitive-name" {
+						name = "account\nprivate-password admin-secret https://private.example/path"
+					}
+					writeJSON(w, 200, map[string]any{"code": 0, "data": subAccount{ID: 99, Name: name, Platform: "openai", GroupIDs: groups, Status: "active", Schedulable: true}})
 				case req.URL.Path == "/api/v1/admin/accounts":
 					if req.URL.Query().Get("group") != "15" || req.URL.Query().Get("lite") != "true" {
 						t.Error("wrong stats group filter")
@@ -292,6 +301,9 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 					}
 					writeJSON(w, 200, map[string]any{"status": status, "phase": "complete", "model": "gpt-6.1-sol", "started_at": finished.Add(-time.Minute).Format(time.RFC3339Nano), "finished_at": finished.Format(time.RFC3339Nano), "input_tokens": 4328, "output_tokens": 2239, "assessment": map[string]string{"quality": quality, "label": "参考"}})
 				case strings.HasPrefix(req.URL.Path, "/device/"):
+					if len(notifications) == 0 && checks != 1 {
+						t.Error("first account alert must precede the group recheck")
+					}
 					notifications = append(notifications, req.URL.Path)
 					writeJSON(w, 200, map[string]int{"code": 200})
 				default:
@@ -329,6 +341,26 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 			}
 			if len(notifications) != 2 || !strings.Contains(notifications[0], "检测到疑似降智") || !strings.Contains(notifications[1], tc.message) || !strings.Contains(notifications[1], "team分组：可用:11个账号，限流:3个账号，总量:14个账号") {
 				t.Fatalf("unexpected notifications: %v", notifications)
+			}
+			if tc.writes > 0 || tc.mode == "moved" || tc.mode == "zero-team-wrong-membership" {
+				for _, notification := range notifications {
+					if !strings.Contains(notification, "ID #99") || !strings.Contains(notification, "来源分组：") || !strings.Contains(notification, "渠道：#") {
+						t.Errorf("account/route details absent from notification: %s", notification)
+					}
+					if tc.mode == "unnamed" && !strings.Contains(notification, "未命名") {
+						t.Error("unnamed account missing fallback")
+					} else if tc.mode == "sensitive-name" {
+						for _, secret := range []string{"private-password", "admin-secret", "https://private.example"} {
+							if strings.Contains(notification, secret) {
+								t.Error("account notification leaked a secret")
+							}
+						}
+					} else if tc.mode != "unnamed" && !strings.Contains(notification, "team-account-test") {
+						t.Error("account name missing")
+					}
+				}
+			} else if !strings.Contains(notifications[0], "账号：未能唯一确认") {
+				t.Error("unmatched detection must explicitly report unknown account")
 			}
 			mu.Unlock()
 			events := store.AdminState(nil)["remediations"].([]RemediationEvent)

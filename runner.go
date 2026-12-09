@@ -463,6 +463,12 @@ func (r *Runner) notifyResult(result Result, response testResponse) {
 	if !degraded && !r.store.NotifyAll() {
 		return
 	}
+	if degraded && (result.TargetName == "codex-满血不降智" || result.TargetName == "codex-不降智") {
+		if config, err := r.store.RemediationConfig(); err == nil && config.Enabled {
+			// Remediation adds the uniquely matched account to the first alert.
+			return
+		}
+	}
 	if label == "" {
 		label = quality
 	}
