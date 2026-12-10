@@ -82,6 +82,7 @@ type ProbeRecord struct {
 // It takes precedence over the optional administrator email policy for legacy
 // accounts. Manual changes and uncertain writes never acquire inferred provenance.
 type ProbeMovement struct {
+	EventID       string    `json:"event_id,omitempty"`
 	AccountID     int64     `json:"account_id"`
 	EvidenceID    string    `json:"evidence_id"`
 	Provenance    string    `json:"provenance,omitempty"`

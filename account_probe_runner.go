@@ -138,8 +138,15 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 	var runErr error
 	var client *remediationClient
 	moved := false
+	pendingAlerts := []ProbeRecord{}
+	alertFailed := false
 	defer func() {
 		round.ChecksFinishedAt = time.Now().UTC()
+		if len(pendingAlerts) > 0 {
+			if err := p.sendProbeBatch(round.ID, pendingAlerts); err != nil {
+				alertFailed = true
+			}
+		}
 		round.State = "completed"
 		if runErr != nil {
 			round.State = "failed"
@@ -158,24 +165,36 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 		}
 		round.FinishedAt = time.Now().UTC()
 		round.Notification = "none"
-		if config.NotifyAll || round.State != "completed" || round.Counts["confirmed_incorrect"] > 0 || round.Counts["mixed"] > 0 || round.Counts["unknown"] > 0 || moved {
+		if alertFailed {
+			round.Notification = "failed"
+		}
+		if config.NotifyAll || round.State != "completed" || round.Counts["confirmed_incorrect"] > 0 || round.Counts["mixed"] > 0 || round.Counts["unknown"] > 0 || moved || alertFailed {
 			round.Notification = "pending"
 			if err := p.store.write("rounds/"+round.ID+"/summary", round); err != nil {
 				slog.Error("probe summary save failed")
 				return
 			}
-			msg := fmt.Sprintf("北京时间 %s\n本轮 %d/%d：通过 %d，确认降智 %d，混合 %d，未知 %d，跳过 %d\n%s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.Message)
-			msg += fmt.Sprintf("\nFree 账号 %d；账号检测 %s；含复检 %s", round.Counts["free"], round.ChecksFinishedAt.Sub(round.StartedAt).Round(time.Second), round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
+			msg := fmt.Sprintf("%s · %d/%d\n正常 %d · 降智 %d · 混合 %d · 失败 %d · 跳过 %d\n耗时 %s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
+			if round.Message != "" {
+				msg += "\n" + round.Message
+			}
+			if alertFailed {
+				msg += "\n部分账号通知发送失败，请查看后台"
+			}
 			if len(round.Rechecks) > 0 {
-				msg += "\n" + strings.Join(round.Rechecks, "\n")
+				msg += "\n" + strings.Join(round.Rechecks, "；")
 			}
 			if client != nil && ctx.Err() == nil {
 				msg += "\n" + p.groupStats(ctx, client, config)
 			}
+
 			if err := p.runner.notify("糖果账号检测汇总", msg); err != nil {
 				round.Notification = "failed"
 			} else {
 				round.Notification = "sent"
+				if alertFailed {
+					round.Notification = "failed"
+				}
 			}
 		}
 		round.FinishedAt = time.Now().UTC()
@@ -246,6 +265,15 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 		infraFailures := 0
 		for result := range results {
 			record := result.record
+			if probeNeedsAlert(record) {
+				pendingAlerts = append(pendingAlerts, record)
+				if len(pendingAlerts) == 10 {
+					if err := p.sendProbeBatch(round.ID, pendingAlerts); err != nil {
+						alertFailed = true
+					}
+					pendingAlerts = nil
+				}
+			}
 			if result.err != nil {
 				runErr = result.err
 			}
@@ -358,7 +386,6 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 			if err = save(); err != nil {
 				return
 			}
-			p.notifyProbeRecord(&record, c, config)
 			return
 		}
 	}
@@ -406,7 +433,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	if degraded && config.AutoRestore {
 		requiredPasses = config.RestorePasses
 	}
-	consecutivePasses, wrong := 0, 0
+	consecutivePasses, wrong, correct := 0, 0, 0
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			record.Outcome = "retesting"
@@ -430,6 +457,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		}
 		if result.Grade == "pass" {
 			consecutivePasses++
+			correct++
 		} else {
 			consecutivePasses = 0
 		}
@@ -438,7 +466,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		}
 		if result.fatal() || slices.Contains([]string{"upstream_auth", "credential_expired", "credential_unavailable"}, result.Category) {
 			record.Outcome = "unknown"
-			break
+			return
 		}
 		if wrong == 0 && consecutivePasses >= requiredPasses {
 			record.Outcome = "pass"
@@ -456,6 +484,9 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 			break
 		}
 	}
+	if wrong > 0 && correct == 0 && record.Outcome != "skipped" && ctx.Err() == nil {
+		record.Outcome = "confirmed_incorrect"
+	}
 	if err = save(); err != nil {
 		return
 	}
@@ -467,26 +498,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	if err = save(); err != nil {
 		return
 	}
-	p.notifyProbeRecord(&record, c, config)
 	return
-}
-func (p *AccountProber) notifyProbeRecord(record *ProbeRecord, c *remediationClient, config ProbeConfig) {
-	if record.Outcome == "confirmed_incorrect" || record.Outcome == "unknown" || record.Outcome == "mixed" || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action) {
-		msg := fmt.Sprintf("北京时间 %s\n账号：%s（ID #%d）\n模型：%s · 套餐：%s\n分组：%v\n结果：%s\n%s", time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02 15:04"), record.Name, record.AccountID, config.Model, record.Plan, record.Groups, record.Outcome, record.ActionMessage)
-		for i, a := range record.Attempts {
-			answer := []rune(sanitizeFailureDetail(a.Answer, c.config.SubURL, c.config.SubPassword, c.config.SubAdminKey, c.config.NewToken, config.RecoveryPassword))
-			if len(answer) > 100 {
-				answer = append(answer[:100], '…')
-			}
-			msg += fmt.Sprintf("\n第%d次：%s · %s · %s · HTTP %d / 上游 %d", i+1, a.Grade, string(answer), a.Category, a.HTTPStatus, a.UpstreamStatus)
-		}
-		notifyErr := p.runner.notify("糖果账号检测处理", msg)
-		record.Notification = "sent"
-		if notifyErr != nil {
-			record.Notification = "failed"
-			record.ActionMessage += "；Bark 发送失败（不会重做迁移）"
-		}
-	}
 }
 func safeAccountName(name string) string {
 	name = strings.Join(strings.Fields(name), " ")
@@ -596,6 +608,21 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 	if readErr != nil || recoveryErr != nil || !idle || !sameGroupIDs(latest.GroupIDs, current.GroupIDs) || latest.Status != current.Status || latest.Schedulable != current.Schedulable || latest.Credentials.Plan != current.Credentials.Plan || (!current.UpdatedAt.IsZero() && !latest.UpdatedAt.Equal(current.UpdatedAt)) {
 		return "skipped", "写入前账号或恢复状态已变化，本轮不移组"
 	}
+	reason := "存在完整错答且本轮没有正确答案"
+	if restore {
+		reason = "连续正确答案达到恢复条件"
+		if movement.Provenance == "administrator_email_policy" {
+			reason += "；按管理员历史归属清单恢复"
+		}
+	}
+	if toFree {
+		reason = "实时套餐确认变为 Free"
+	}
+	eventID, auditErr := p.store.beginChange(current.ID, current.Name, evidence, reason, current.GroupIDs, after, groups)
+	if auditErr != nil {
+		return "skipped", "分组变动记录无法保存，未写入"
+	}
+	movement.EventID = eventID
 	movement.State = state
 	movement.UpdatedAt = time.Now().UTC()
 	if err = p.store.write(path, movement); err != nil {
@@ -631,7 +658,11 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 		message = fmt.Sprintf("%s → %s；已核验", names(current.GroupIDs), names(after))
 	}
 	if err = p.store.write(path, movement); err != nil {
+		_ = p.store.finishChange(eventID, "uncertain")
 		return "uncertain", "写后审计保存失败，请核对；不会自动重试"
+	}
+	if err = p.store.finishChange(eventID, action); err != nil {
+		return "uncertain", "分组写入后变动记录未完成，请核对"
 	}
 	return action, message
 }

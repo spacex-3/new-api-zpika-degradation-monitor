@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -284,16 +285,16 @@ func TestProbeWrongMixedMigrationAndRestore(t *testing.T) {
 	f.answers[2] = []string{"29", "unknown", "unknown"}
 	rec, err = p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
-	assert.Equal(t, "mixed", rec.Outcome)
-	assert.Empty(t, rec.Action)
-	assert.Equal(t, 2, f.putCount)
+	assert.Equal(t, "confirmed_incorrect", rec.Outcome)
+	assert.Equal(t, "moved", rec.Action)
+	assert.Equal(t, 3, f.putCount)
 	// Existing degraded accounts have no guessed provenance.
 	a = f.add(3, "business", 18)
 	rec, err = p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
 	assert.Equal(t, "skipped", rec.Action)
 	assert.Contains(t, rec.ActionMessage, "缺少可信")
-	assert.Equal(t, 2, f.putCount)
+	assert.Equal(t, 3, f.putCount)
 }
 func TestProbeProtectsManualChangesAndUncertainWrites(t *testing.T) {
 	p, f, c, recovery, cfg := probeHarness(t)
@@ -380,7 +381,7 @@ func TestProbeAdminRoutesAndAssetPrivacy(t *testing.T) {
 	auth, err := NewAuth(hex.EncodeToString(hash[:]), make([]byte, 32), "https://monitor.example.invalid", false)
 	require.NoError(t, err)
 	app := &App{store: p.runner.store, runner: p.runner, auth: auth}
-	for _, path := range []string{"/api/admin/account-probes", "/api/admin/account-probes/groups", "/api/admin/account-probes/rounds/round_aa"} {
+	for _, path := range []string{"/api/admin/account-probes", "/api/admin/account-probes/groups", "/api/admin/account-probes/changes.csv", "/api/admin/account-probes/rounds/round_aa"} {
 		response := httptest.NewRecorder()
 		app.routes().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
 		assert.Equal(t, 401, response.Code)
@@ -519,9 +520,12 @@ func TestProbeRetriesStreamErrorsWithSingleBudget(t *testing.T) {
 	}{
 		{"transient", []string{"stream_error", "21"}, "pass", 2},
 		{"persistent", []string{"stream_error"}, "unknown", 3},
+		{"single wrong", []string{"29", "stream_error", "stream_error"}, "confirmed_incorrect", 3},
+		{"correct veto", []string{"29", "21", "stream_error"}, "mixed", 3},
 		{"auth", []string{"auth_error", "21"}, "unknown", 1},
-		{"error then wrong", []string{"stream_error", "29", "29"}, "mixed", 3},
-		{"wrong then error", []string{"29", "stream_error", "29"}, "mixed", 3},
+		{"wrong then auth", []string{"29", "auth_error"}, "unknown", 2},
+		{"error then wrong", []string{"stream_error", "29", "29"}, "confirmed_incorrect", 3},
+		{"wrong then error", []string{"29", "stream_error", "29"}, "confirmed_incorrect", 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -533,7 +537,12 @@ func TestProbeRetriesStreamErrorsWithSingleBudget(t *testing.T) {
 			assert.Equal(t, tc.outcome, got.Outcome)
 			assert.Len(t, got.Attempts, tc.calls)
 			assert.Equal(t, tc.calls, f.calls[1])
-			assert.Zero(t, f.putCount)
+			if tc.outcome == "confirmed_incorrect" {
+				assert.Equal(t, 1, f.putCount)
+				assert.Equal(t, "moved", got.Action)
+			} else {
+				assert.Zero(t, f.putCount)
+			}
 		})
 	}
 }
@@ -659,7 +668,7 @@ func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
 	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic-device"))
 	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
-	assert.Equal(t, "failed", got.Notification)
+	require.Error(t, p.sendProbeBatch("round_aa", []ProbeRecord{got}))
 	var saved ProbeRecord
 	require.NoError(t, p.store.read("rounds/round_aa/1", &saved))
 	assert.Equal(t, "failed", saved.Notification)
@@ -691,4 +700,89 @@ func TestProbeFreeMoveDoesNotOverwriteConcurrentGroupChange(t *testing.T) {
 	assert.Equal(t, "skipped", got.Action)
 	assert.Zero(t, f.putCount)
 	assert.ElementsMatch(t, []int64{18, 7}, f.accounts[1].GroupIDs)
+}
+
+func TestProbeBatchesTenAlertsAndFlushesRemainder(t *testing.T) {
+	p, f, _, _, cfg := probeHarness(t)
+	cfg.Concurrency = 1
+	cfg.AutoMigrate = false
+	cfg.AutoRestore = false
+	raw, err := json.Marshal(RemediationConfig{SubURL: f.server.URL, SubEmail: "test@example.invalid", SubPassword: "synthetic"})
+	require.NoError(t, err)
+	sealed, err := p.runner.store.seal("settings:remediation", string(raw))
+	require.NoError(t, err)
+	p.runner.store.state.Settings.EncryptedRemediation = sealed
+	for id := int64(1); id <= 23; id++ {
+		f.add(id, "business", 15)
+		f.answers[id] = []string{"unknown"}
+	}
+	batches := []int{}
+	summaries := 0
+	bark := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "降智检测", r.URL.Query().Get("group"))
+		if strings.Contains(r.URL.Path, "糖果检测 ·") {
+			batches = append(batches, strings.Count(r.URL.Path, "：请求失败"))
+			assert.NotContains(t, r.URL.Path, "第1次")
+		} else if strings.Contains(r.URL.Path, "糖果账号检测汇总") {
+			summaries++
+		}
+		_, _ = w.Write([]byte(`{"code":200}`))
+	}))
+	defer bark.Close()
+	p.runner.client = bark.Client()
+	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic"))
+	p.run(context.Background(), cfg, ProbeRound{ID: "round_ab", State: "running", StartedAt: time.Now(), Counts: map[string]int{}}, 0)
+	assert.Equal(t, []int{10, 10, 3}, batches)
+	assert.Equal(t, 1, summaries)
+	for id := int64(1); id <= 23; id++ {
+		var rec ProbeRecord
+		require.NoError(t, p.store.read(fmt.Sprintf("rounds/round_ab/%d", id), &rec))
+		assert.Equal(t, "sent", rec.Notification)
+	}
+	var round ProbeRound
+	require.NoError(t, p.store.read("rounds/round_ab/summary", &round))
+	assert.Equal(t, "sent", round.Notification)
+	assert.Equal(t, 23, round.Completed)
+}
+
+func TestProbeChangeCSVPreservesMoveRestoreAndEscapesCells(t *testing.T) {
+	p, f, c, rec, cfg := probeHarness(t)
+	a := f.add(1, "business", 15, 7)
+	a.Name = "=unsafe,\"cell\""
+	f.accounts[1] = a
+	action, _ := p.move(context.Background(), c, rec, cfg, "round_aa", a, false)
+	require.Equal(t, "moved", action)
+	action, _ = p.move(context.Background(), c, rec, cfg, "round_bb", f.accounts[1], true)
+	require.Equal(t, "restored", action)
+	events, err := p.store.changes()
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	assert.Equal(t, "restored", events[0].State)
+	assert.ElementsMatch(t, []int64{18, 7}, events[0].Before)
+	assert.ElementsMatch(t, []int64{15, 7}, events[0].After)
+	assert.Contains(t, events[0].BeforeNames, "降智(#18)")
+	assert.Contains(t, events[0].AfterNames, "team(#15)")
+	// Overwritten current movement must not lose the earlier separate event.
+	require.NoError(t, p.store.cleanup(1))
+	events, err = p.store.changes()
+	require.NoError(t, err)
+	assert.Len(t, events, 2)
+	app := &App{runner: p.runner}
+	w := httptest.NewRecorder()
+	app.exportProbeChanges(w, httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, 200, w.Code)
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	assert.Contains(t, w.Header().Get("Content-Disposition"), "attachment")
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(w.Body.String(), "\xef\xbb\xbf"))).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	assert.Equal(t, "'=unsafe,\"cell\"", rows[1][2])
+	assert.Contains(t, rows[1][3], "降智")
+	assert.Contains(t, rows[1][4], "team")
+	require.NoError(t, p.store.write("movements/2", ProbeMovement{AccountID: 2, EvidenceID: "round_cc", Before: []int64{19}, After: []int64{18}, State: "restored", UpdatedAt: time.Now()}))
+	events, err = p.store.changes()
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	assert.Contains(t, events[0].Reason, "历史")
+	assert.Equal(t, []int64{18}, events[0].Before)
 }

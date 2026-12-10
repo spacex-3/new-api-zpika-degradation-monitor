@@ -179,7 +179,15 @@ func (p *AccountProber) trackExternalMove(ctx context.Context, c *remediationCli
 	if err == nil && slices.Contains([]string{"migrating", "restoring", "uncertain"}, previous.State) {
 		return errors.New("账号存在未确认移组记录")
 	}
-	movement := ProbeMovement{AccountID: event.AccountID, EvidenceID: event.ResultID, Before: slices.Clone(before), After: slices.Clone(after), State: "migrating", DegradedGroup: degraded, UpdatedAt: time.Now().UTC()}
+	groups, groupErr := c.probeGroups(ctx)
+	if groupErr != nil {
+		return errors.New("变动记录分组名称读取失败")
+	}
+	eventID, auditErr := p.store.beginChange(event.AccountID, event.AccountName, event.ResultID, "鹈鹕检测降智", before, after, groups)
+	if auditErr != nil {
+		return errors.New("分组变动记录无法保存")
+	}
+	movement := ProbeMovement{EventID: eventID, AccountID: event.AccountID, EvidenceID: event.ResultID, Before: slices.Clone(before), After: slices.Clone(after), State: "migrating", DegradedGroup: degraded, UpdatedAt: time.Now().UTC()}
 	if err = p.store.write(path, movement); err != nil {
 		return errors.New("原分组记录保存失败，停止迁移")
 	}
@@ -193,7 +201,10 @@ func (p *AccountProber) finishExternalMove(id int64, state string) error {
 	}
 	m.State = state
 	m.UpdatedAt = time.Now().UTC()
-	return p.store.write(path, m)
+	if err := p.store.write(path, m); err != nil {
+		return err
+	}
+	return p.store.finishChange(m.EventID, state)
 }
 
 func (a *App) probeGroups(w http.ResponseWriter, r *http.Request) {
