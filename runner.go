@@ -9,10 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -515,15 +513,22 @@ func (r *Runner) notifyContext(ctx context.Context, title, body string) error {
 	if !ok {
 		return errors.New("尚未配置 Bark 地址")
 	}
-	endpoint := strings.TrimRight(barkURL, "/") + "/" + url.PathEscape(title) + "/" + url.PathEscape(sanitizeFailureDetail(body))
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	// JSON avoids URL decoding of '+' and URL length limits for whole-round alerts.
+	// Redact secrets without the error-detail helper's 500-character truncation.
+	payload, err := json.Marshal(map[string]any{
+		"title":     title,
+		"body":      sensitiveFailurePattern.ReplaceAllString(strings.TrimSpace(body), "[敏感信息已隐藏]"),
+		"group":     "降智检测",
+		"isArchive": "1",
+	})
+	if err != nil {
+		return errors.New("Bark 消息生成失败")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(barkURL, "/"), bytes.NewReader(payload))
 	if err != nil {
 		return errors.New("Bark 地址无效")
 	}
-	query := request.URL.Query()
-	query.Set("group", "降智检测")
-	query.Set("isArchive", strconv.Itoa(1))
-	request.URL.RawQuery = query.Encode()
+	request.Header.Set("Content-Type", "application/json")
 	response, err := r.client.Do(request)
 	if err != nil {
 		return errors.New("无法连接 Bark 服务")

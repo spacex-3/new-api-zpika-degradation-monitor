@@ -300,11 +300,12 @@ func TestAutomaticRemediationWorkflow(t *testing.T) {
 						status = "failed"
 					}
 					writeJSON(w, 200, map[string]any{"status": status, "phase": "complete", "model": "gpt-6.1-sol", "started_at": finished.Add(-time.Minute).Format(time.RFC3339Nano), "finished_at": finished.Format(time.RFC3339Nano), "input_tokens": 4328, "output_tokens": 2239, "assessment": map[string]string{"quality": quality, "label": "参考"}})
-				case strings.HasPrefix(req.URL.Path, "/device/"):
+				case req.URL.Path == "/device":
 					if len(notifications) == 0 && checks != 1 {
 						t.Error("first account alert must precede the group recheck")
 					}
-					notifications = append(notifications, req.URL.Path)
+					message := readBarkMessage(t, req)
+					notifications = append(notifications, message["title"]+"\n"+message["body"])
 					writeJSON(w, 200, map[string]int{"code": 200})
 				default:
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
@@ -686,13 +687,14 @@ func TestSubReportMessagesAndDelivery(t *testing.T) {
 					}
 					writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": items, "total": count, "page_size": 1000}})
 				default:
-					if !strings.HasPrefix(req.URL.Path, "/device/") {
+					if req.URL.Path != "/device" {
 						t.Errorf("unexpected API/write %s %s", req.Method, req.URL.Path)
 						w.WriteHeader(404)
 						return
 					}
 					barkCalls++
-					delivered = req.URL.Path
+					message := readBarkMessage(t, req)
+					delivered = message["title"] + "\n" + message["body"]
 					if tc.mode == "bark-fail" {
 						w.WriteHeader(500)
 						return

@@ -143,7 +143,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 	defer func() {
 		round.ChecksFinishedAt = time.Now().UTC()
 		if len(pendingAlerts) > 0 {
-			if err := p.sendProbeBatch(round.ID, pendingAlerts); err != nil {
+			if err := p.sendProbeAlerts(round.ID, pendingAlerts); err != nil {
 				alertFailed = true
 			}
 		}
@@ -267,12 +267,6 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 			record := result.record
 			if probeNeedsAlert(record) {
 				pendingAlerts = append(pendingAlerts, record)
-				if len(pendingAlerts) == 10 {
-					if err := p.sendProbeBatch(round.ID, pendingAlerts); err != nil {
-						alertFailed = true
-					}
-					pendingAlerts = nil
-				}
 			}
 			if result.err != nil {
 				runErr = result.err
@@ -671,15 +665,50 @@ func (p *AccountProber) groupStats(ctx context.Context, c *remediationClient, co
 	if err != nil {
 		return "分组统计读取失败"
 	}
-	lines := []string{}
+	type groupCount struct {
+		group subGroup
+		stats teamStats
+		err   error
+	}
+	counts := []groupCount{}
 	for _, g := range groups {
-		if slices.Contains(config.SourceGroups, g.ID) || g.ID == config.DegradedGroup || (config.AccountPolicy != nil && config.AccountPolicy.AutoFree && g.ID == config.AccountPolicy.FreeGroup) {
-			stats, err := c.teamStats(ctx, g.ID)
-			if err != nil {
-				lines = append(lines, g.Name+"分组：统计读取失败")
-			} else {
-				lines = append(lines, stats.groupSummary(g.Name))
-			}
+		if !slices.Contains(config.SourceGroups, g.ID) && !(config.TestDegraded && g.ID == config.DegradedGroup) {
+			continue
+		}
+		if config.AccountPolicy != nil && g.ID == config.AccountPolicy.FreeGroup {
+			continue
+		}
+		stats, err := c.teamStats(ctx, g.ID)
+		counts = append(counts, groupCount{g, stats, err})
+	}
+	// Keep the requested named groups stable; additional source groups use size order.
+	rank := func(g subGroup) int {
+		switch strings.ReplaceAll(g.Name, " ", "") {
+		case "0刀team":
+			return 0
+		case "team":
+			return 1
+		}
+		if g.ID == config.DegradedGroup {
+			return 3
+		}
+		return 2
+	}
+	slices.SortFunc(counts, func(a, b groupCount) int {
+		if diff := rank(a.group) - rank(b.group); diff != 0 {
+			return diff
+		}
+		if a.stats.Total != b.stats.Total {
+			return b.stats.Total - a.stats.Total
+		}
+		return strings.Compare(a.group.Name, b.group.Name)
+	})
+	lines := []string{}
+	for _, item := range counts {
+		if item.err != nil {
+			lines = append(lines, item.group.Name+"：统计读取失败")
+		} else {
+			lines = append(lines, fmt.Sprintf("%s：可用 %d / 限流 %d / 总计 %d", item.group.Name, item.stats.Available, item.stats.RateLimited, item.stats.Total))
 		}
 	}
 	return strings.Join(lines, "\n")

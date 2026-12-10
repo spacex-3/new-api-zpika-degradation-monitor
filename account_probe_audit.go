@@ -166,15 +166,13 @@ func (a *App) exportProbeChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func probeNeedsAlert(record ProbeRecord) bool {
-	return slices.Contains([]string{"confirmed_incorrect", "unknown", "mixed"}, record.Outcome) || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
+	return record.Outcome == "unknown" || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
 }
-func (p *AccountProber) sendProbeBatch(roundID string, records []ProbeRecord) error {
+func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	if len(records) > 10 {
-		return errors.New("账号通知批次超过10个")
-	}
+	slices.SortFunc(records, func(a, b ProbeRecord) int { return strings.Compare(a.Name, b.Name) })
 	// Persist the delivery attempt before sending; a restart does not resend it.
 	for i := range records {
 		records[i].Notification = "pending"

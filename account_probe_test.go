@@ -660,7 +660,7 @@ func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
 		original.ServeHTTP(w, r)
 	})
 	bark := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "降智检测", r.URL.Query().Get("group"))
+		_ = readBarkMessage(t, r)
 		w.WriteHeader(502)
 	}))
 	defer bark.Close()
@@ -668,7 +668,7 @@ func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
 	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic-device"))
 	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
-	require.Error(t, p.sendProbeBatch("round_aa", []ProbeRecord{got}))
+	require.Error(t, p.sendProbeAlerts("round_aa", []ProbeRecord{got}))
 	var saved ProbeRecord
 	require.NoError(t, p.store.read("rounds/round_aa/1", &saved))
 	assert.Equal(t, "failed", saved.Notification)
@@ -702,7 +702,7 @@ func TestProbeFreeMoveDoesNotOverwriteConcurrentGroupChange(t *testing.T) {
 	assert.ElementsMatch(t, []int64{18, 7}, f.accounts[1].GroupIDs)
 }
 
-func TestProbeBatchesTenAlertsAndFlushesRemainder(t *testing.T) {
+func TestProbeSendsOneWholeRoundAlert(t *testing.T) {
 	p, f, _, _, cfg := probeHarness(t)
 	cfg.Concurrency = 1
 	cfg.AutoMigrate = false
@@ -719,11 +719,12 @@ func TestProbeBatchesTenAlertsAndFlushesRemainder(t *testing.T) {
 	batches := []int{}
 	summaries := 0
 	bark := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "降智检测", r.URL.Query().Get("group"))
-		if strings.Contains(r.URL.Path, "糖果检测 ·") {
-			batches = append(batches, strings.Count(r.URL.Path, "：请求失败"))
-			assert.NotContains(t, r.URL.Path, "第1次")
-		} else if strings.Contains(r.URL.Path, "糖果账号检测汇总") {
+		message := readBarkMessage(t, r)
+		if strings.Contains(message["title"], "糖果检测 ·") {
+			batches = append(batches, strings.Count(message["body"], "：请求失败"))
+			assert.NotContains(t, message["body"], "第1次")
+			assert.Contains(t, message["body"], "#23：请求失败")
+		} else if strings.Contains(message["title"], "糖果账号检测汇总") {
 			summaries++
 		}
 		_, _ = w.Write([]byte(`{"code":200}`))
@@ -732,7 +733,7 @@ func TestProbeBatchesTenAlertsAndFlushesRemainder(t *testing.T) {
 	p.runner.client = bark.Client()
 	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic"))
 	p.run(context.Background(), cfg, ProbeRound{ID: "round_ab", State: "running", StartedAt: time.Now(), Counts: map[string]int{}}, 0)
-	assert.Equal(t, []int{10, 10, 3}, batches)
+	assert.Equal(t, []int{23}, batches)
 	assert.Equal(t, 1, summaries)
 	for id := int64(1); id <= 23; id++ {
 		var rec ProbeRecord
@@ -785,4 +786,33 @@ func TestProbeChangeCSVPreservesMoveRestoreAndEscapesCells(t *testing.T) {
 	require.Len(t, events, 3)
 	assert.Contains(t, events[0].Reason, "历史")
 	assert.Equal(t, []int64{18}, events[0].Before)
+}
+
+func TestProbeAlertSelection(t *testing.T) {
+	for _, tc := range []struct {
+		outcome, action string
+		want            bool
+	}{
+		{"pass", "", false}, {"confirmed_incorrect", "", false},
+		{"confirmed_incorrect", "skipped", false}, {"mixed", "", false},
+		{"skipped", "", false}, {"unknown", "", true},
+		{"confirmed_incorrect", "moved", true}, {"pass", "restored", true},
+		{"free", "moved_free", true}, {"confirmed_incorrect", "uncertain", true},
+	} {
+		assert.Equal(t, tc.want, probeNeedsAlert(ProbeRecord{Outcome: tc.outcome, Action: tc.action}), "%s/%s", tc.outcome, tc.action)
+	}
+}
+
+func TestProbeSummaryOnlyTestedGroupsInRequestedOrder(t *testing.T) {
+	p, f, c, _, cfg := probeHarness(t)
+	cfg.AccountPolicy = &ProbeAccountPolicy{AutoFree: true, FreeGroup: 6}
+	f.add(1, "business", 15)
+	f.add(2, "business", 19)
+	f.add(3, "business", 19)
+	f.add(4, "business", 18)
+	f.add(5, "free", 6)
+	summary := p.groupStats(context.Background(), c, cfg)
+	assert.Equal(t, "0刀team：可用 2 / 限流 0 / 总计 2\nteam：可用 1 / 限流 0 / 总计 1\n降智：可用 1 / 限流 0 / 总计 1", summary)
+	cfg.TestDegraded = false
+	assert.NotContains(t, p.groupStats(context.Background(), c, cfg), "降智")
 }

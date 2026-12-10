@@ -447,9 +447,9 @@ func TestRunnerRetriesThreeTimesAndRestrictsFailureDetail(t *testing.T) {
 				"status": "failed", "phase": "complete",
 				"error": "request to " + baseURL + " failed with api_key=" + apiKey,
 			})
-		case strings.HasPrefix(r.URL.Path, "/device/"):
+		case r.URL.Path == "/device":
 			notifications++
-			notificationPath = r.URL.Path
+			notificationPath = readBarkMessage(t, r)["body"]
 			_, _ = io.WriteString(w, `{"code":200}`)
 		default:
 			http.NotFound(w, r)
@@ -517,7 +517,7 @@ func TestRunnerRetriesThenNotifiesDegradedResult(t *testing.T) {
 			_, _ = io.WriteString(w, `{"status":"failed","phase":"complete","error":"temporary failure"}`)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/tests/job_"):
 			_, _ = io.WriteString(w, `{"status":"succeeded","phase":"complete","result":{"html":"<!doctype html>"},"assessment":{"quality":"degraded","label":"疑似降智","reason":"quality changed"}}`)
-		case strings.HasPrefix(r.URL.Path, "/device/"):
+		case r.URL.Path == "/device":
 			notifications++
 			_, _ = io.WriteString(w, `{"code":200}`)
 		default:
@@ -789,4 +789,33 @@ func TestLegacyPublicHistoryHidesExtraChecksAfterRestart(t *testing.T) {
 	after, err := os.ReadFile(store.statePath)
 	require.NoError(t, err)
 	assert.Equal(t, before, after, "history normalization must be idempotent")
+}
+
+// Decode the actual Bark JSON contract rather than reconstructing URL payloads.
+func readBarkMessage(t *testing.T, r *http.Request) map[string]string {
+	t.Helper()
+	assert.Equal(t, http.MethodPost, r.Method)
+	assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+	var message map[string]string
+	require.NoError(t, json.NewDecoder(r.Body).Decode(&message))
+	assert.Equal(t, "降智检测", message["group"])
+	assert.Equal(t, "1", message["isArchive"])
+	return message
+}
+
+func TestBarkJSONPreservesPlusAndLongAccountList(t *testing.T) {
+	store := testStore(t)
+	body := strings.Repeat("member+tag@example.invalid #42：已恢复原组\n", 30)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/prefix/device", r.URL.Path)
+		message := readBarkMessage(t, r)
+		assert.Equal(t, strings.TrimSpace(body)+"\n[敏感信息已隐藏]", message["body"])
+		assert.NotContains(t, r.RequestURI, "member")
+		_, _ = io.WriteString(w, `{"code":200}`)
+	}))
+	defer server.Close()
+	require.NoError(t, store.SetBarkURL(server.URL+"/prefix/device"))
+	runner := NewRunner(store, server.URL)
+	runner.client = server.Client()
+	require.NoError(t, runner.notify("账号处理", body+"https://private.example.invalid/secret"))
 }
