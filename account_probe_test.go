@@ -668,7 +668,7 @@ func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
 	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic-device"))
 	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
-	require.Error(t, p.sendProbeAlerts("round_aa", []ProbeRecord{got}))
+	require.Error(t, p.sendProbeAlerts("round_aa", []ProbeRecord{got}, nil))
 	var saved ProbeRecord
 	require.NoError(t, p.store.read("rounds/round_aa/1", &saved))
 	assert.Equal(t, "failed", saved.Notification)
@@ -723,6 +723,7 @@ func TestProbeSendsOneWholeRoundAlert(t *testing.T) {
 		if strings.Contains(message["title"], "糖果检测 ·") {
 			batches = append(batches, strings.Count(message["body"], "：请求失败"))
 			assert.NotContains(t, message["body"], "第1次")
+			assert.Equal(t, 23, strings.Count(message["body"], "【team】"))
 			assert.Contains(t, message["body"], "#23：请求失败")
 		} else if strings.Contains(message["title"], "糖果账号检测汇总") {
 			summaries++
@@ -815,4 +816,26 @@ func TestProbeSummaryOnlyTestedGroupsInRequestedOrder(t *testing.T) {
 	assert.Equal(t, "0刀team：可用 2 / 限流 0 / 总计 2\nteam：可用 1 / 限流 0 / 总计 1\n降智：可用 1 / 限流 0 / 总计 1", summary)
 	cfg.TestDegraded = false
 	assert.NotContains(t, p.groupStats(context.Background(), c, cfg), "降智")
+}
+
+func TestProbeAlertGroupTransitions(t *testing.T) {
+	p, f, c, recovery, cfg := probeHarness(t)
+	groups, err := c.probeGroups(context.Background())
+	require.NoError(t, err)
+	a := f.add(1, "business", 15, 7)
+	assert.Equal(t, "team、other", p.alertGroups("round_aa", ProbeRecord{AccountID: 1, Groups: a.GroupIDs, Outcome: "unknown"}, groups))
+	action, _ := p.move(context.Background(), c, recovery, cfg, "round_aa", a, false)
+	require.Equal(t, "moved", action)
+	rec := ProbeRecord{AccountID: 1, Groups: a.GroupIDs, Action: action}
+	assert.Equal(t, "team、other → other、降智", p.alertGroups("round_aa", rec, groups))
+	assert.Equal(t, "team、other", p.alertGroups("round_bb", rec, groups), "stale movement must not be used")
+	a = f.accounts[1]
+	action, _ = p.move(context.Background(), c, recovery, cfg, "round_bb", a, true)
+	require.Equal(t, "restored", action)
+	rec = ProbeRecord{AccountID: 1, Groups: a.GroupIDs, Action: action}
+	assert.Equal(t, "other、降智 → team、other", p.alertGroups("round_bb", rec, groups))
+	rec.Action = "uncertain"
+	assert.Equal(t, "other、降智", p.alertGroups("round_bb", rec, groups), "unconfirmed destination must not be presented as current")
+	assert.Equal(t, "#999", p.alertGroups("round_bb", ProbeRecord{Groups: []int64{999}}, groups))
+	assert.Equal(t, "分组未知", p.alertGroups("round_bb", ProbeRecord{}, groups))
 }

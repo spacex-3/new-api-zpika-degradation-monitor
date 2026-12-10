@@ -168,7 +168,7 @@ func (a *App) exportProbeChanges(w http.ResponseWriter, r *http.Request) {
 func probeNeedsAlert(record ProbeRecord) bool {
 	return record.Outcome == "unknown" || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
 }
-func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord) error {
+func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, groups []subGroup) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -202,7 +202,9 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord) e
 		}
 		name := safeAccountName(rec.Name)
 		name = sanitizeFailureDetail(name, cfg.SubURL, cfg.SubPassword, cfg.SubAdminKey, cfg.NewToken, policy.RecoveryPassword)
-		lines = append(lines, fmt.Sprintf("%s #%d：%s", name, rec.AccountID, label))
+		groupLabel := p.alertGroups(roundID, rec, groups)
+		groupLabel = sanitizeFailureDetail(groupLabel, cfg.SubURL, cfg.SubPassword, cfg.SubAdminKey, cfg.NewToken, policy.RecoveryPassword)
+		lines = append(lines, fmt.Sprintf("【%s】%s #%d：%s", groupLabel, name, rec.AccountID, label))
 	}
 	notifyErr := p.runner.notify(fmt.Sprintf("糖果检测 · %d 个账号", len(records)), strings.Join(lines, "\n"))
 	state := "sent"
@@ -220,4 +222,38 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord) e
 		return saveErr
 	}
 	return notifyErr
+}
+
+// Use this round's recorded membership, not a later live account lookup.
+func (p *AccountProber) alertGroups(roundID string, rec ProbeRecord, groups []subGroup) string {
+	names := func(ids []int64) string {
+		labels := make([]string, 0, len(ids))
+		for _, id := range ids {
+			label := fmt.Sprintf("#%d", id)
+			for _, group := range groups {
+				if group.ID == id && strings.TrimSpace(group.Name) != "" {
+					label = safeAccountName(group.Name)
+					break
+				}
+			}
+			labels = append(labels, label)
+		}
+		if len(labels) == 0 {
+			return "分组未知"
+		}
+		return strings.Join(labels, "、")
+	}
+	label := names(rec.Groups)
+	if !slices.Contains([]string{"moved", "restored", "moved_free"}, rec.Action) {
+		return label
+	}
+	var movement ProbeMovement
+	if p.store.read(fmt.Sprintf("movements/%d", rec.AccountID), &movement) != nil || movement.AccountID != rec.AccountID || movement.EvidenceID != roundID || movement.State != rec.Action {
+		return label
+	}
+	after := movement.After
+	if rec.Action == "restored" {
+		after = movement.Before
+	}
+	return label + " → " + names(after)
 }

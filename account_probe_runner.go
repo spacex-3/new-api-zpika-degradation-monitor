@@ -137,13 +137,14 @@ func validateProbeGroups(config ProbeConfig, groups []subGroup) error {
 func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round ProbeRound, accountID int64) {
 	var runErr error
 	var client *remediationClient
+	var groups []subGroup
 	moved := false
 	pendingAlerts := []ProbeRecord{}
 	alertFailed := false
 	defer func() {
 		round.ChecksFinishedAt = time.Now().UTC()
 		if len(pendingAlerts) > 0 {
-			if err := p.sendProbeAlerts(round.ID, pendingAlerts); err != nil {
+			if err := p.sendProbeAlerts(round.ID, pendingAlerts, groups); err != nil {
 				alertFailed = true
 			}
 		}
@@ -210,7 +211,6 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 	if runErr != nil {
 		return
 	}
-	var groups []subGroup
 	groups, runErr = client.probeGroups(ctx)
 	if runErr != nil {
 		return
