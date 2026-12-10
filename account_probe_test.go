@@ -839,3 +839,74 @@ func TestProbeAlertGroupTransitions(t *testing.T) {
 	assert.Equal(t, "#999", p.alertGroups("round_bb", ProbeRecord{Groups: []int64{999}}, groups))
 	assert.Equal(t, "分组未知", p.alertGroups("round_bb", ProbeRecord{}, groups))
 }
+
+func TestRecoveryOriginUsesOwnedMovementAndLegacyPolicy(t *testing.T) {
+	p, f, _, _, cfg := probeHarness(t)
+	cfg.AccountPolicy = &ProbeAccountPolicy{LegacyRestore: true, ListGroup: 19, DefaultGroup: 15, Emails: []string{"listed+tag@example.com"}}
+	p.store.config = cfg
+	account := f.add(41, "business", 18, 72)
+	account.Credentials.Email = "listed+tag@example.com"
+	inferred := p.origin(account)
+	require.Equal(t, "ready", inferred.Status)
+	assert.Equal(t, []int64{19}, inferred.OriginalGroups)
+	account.Credentials.Email = "listed tag@example.com"
+	assert.Equal(t, "unknown", p.origin(account).Status)
+	account.Credentials.Email = "other@example.com"
+	assert.Equal(t, []int64{15}, p.origin(account).OriginalGroups)
+	movement := ProbeMovement{AccountID: 41, Before: []int64{19, 72}, After: []int64{18, 72}, State: "moved", DegradedGroup: 18}
+	require.NoError(t, p.store.write("movements/41", movement))
+	actual := p.origin(account)
+	assert.Equal(t, []int64{19}, actual.OriginalGroups)
+	assert.Equal(t, "movement", actual.Provenance)
+	for _, state := range []string{"migrating", "uncertain", "restoring", "restored"} {
+		movement.State = state
+		require.NoError(t, p.store.write("movements/41", movement))
+		assert.Equal(t, "blocked", p.origin(account).Status, state)
+	}
+	movement.State = "moved"
+	require.NoError(t, p.store.write("movements/41", movement))
+	account.GroupIDs = []int64{18}
+	assert.Equal(t, "blocked", p.origin(account).Status, "manual changes must not use legacy fallback")
+	account.GroupIDs = []int64{18, 72}
+	require.NoError(t, os.WriteFile(filepath.Join(p.store.dir, "movements/41.enc"), []byte("corrupt"), 0600))
+	assert.Equal(t, "blocked", p.origin(account).Status)
+}
+
+func TestRecoveryOriginEndpointIsAuthenticatedAndReadOnly(t *testing.T) {
+	p, f, _, _, cfg := probeHarness(t)
+	p.store.config = cfg
+	account := f.add(41, "plus", 18)
+	account.Credentials.Email = "secret-person@example.com"
+	f.accounts[41] = account
+	require.NoError(t, p.store.write("movements/41", ProbeMovement{AccountID: 41, Before: []int64{19}, After: []int64{18}, State: "moved", DegradedGroup: 18}))
+	raw, err := json.Marshal(RemediationConfig{SubURL: f.server.URL, SubEmail: "test@example.invalid", SubPassword: "synthetic"})
+	require.NoError(t, err)
+	encrypted, err := p.runner.store.seal("settings:remediation", string(raw))
+	require.NoError(t, err)
+	p.runner.store.state.Settings.EncryptedRemediation = encrypted
+	hash := sha256.Sum256([]byte("synthetic-admin-token"))
+	auth, err := NewAuth(hex.EncodeToString(hash[:]), make([]byte, 32), "https://monitor.example.invalid", false)
+	require.NoError(t, err)
+	app := &App{store: p.runner.store, runner: p.runner, auth: auth}
+	handler := app.routes()
+	path := "https://monitor.example.invalid/api/admin/account-probes/origins/41"
+	unauthenticated := httptest.NewRecorder()
+	handler.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, path, nil))
+	assert.Equal(t, http.StatusUnauthorized, unauthenticated.Code)
+	cookies := httptest.NewRecorder()
+	_, err = auth.issueSession(cookies)
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.AddCookie(cookies.Result().Cookies()[0])
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+	var result ProbeOrigin
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+	assert.Equal(t, []int64{19}, result.OriginalGroups)
+	assert.Equal(t, "plus", result.Plan)
+	assert.NotContains(t, response.Body.String(), "secret-person")
+	assert.NotContains(t, response.Body.String(), "synthetic")
+	assert.Equal(t, []int64{18}, f.accounts[41].GroupIDs)
+}

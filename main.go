@@ -247,6 +247,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/admin/account-probes/changes.csv", a.auth.requireSession(a.exportProbeChanges))
 	mux.HandleFunc("GET /api/admin/account-probes/groups", a.auth.requireSession(a.probeGroups))
 	mux.HandleFunc("GET /api/admin/account-probes", a.auth.requireSession(a.probeStatus))
+	mux.HandleFunc("GET /api/admin/account-probes/origins/{id}", a.auth.requireSession(a.probeOrigin))
 	mux.HandleFunc("PUT /api/admin/account-probes", a.auth.requireSession(a.updateProbes))
 	mux.HandleFunc("POST /api/admin/account-probes/test", a.auth.requireSession(a.testProbes))
 	mux.HandleFunc("POST /api/admin/account-probes/run", a.auth.requireSession(a.runProbes))

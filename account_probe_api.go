@@ -8,8 +8,104 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
+
+// Recovery reads provenance only. This endpoint never probes or moves an account.
+func (a *App) probeOrigin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, 400, map[string]any{"error": "账号 ID 无效"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	cfg, err := a.store.RemediationConfig()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "管理配置读取失败"})
+		return
+	}
+	c := a.runner.remediationClient(cfg)
+	if err = c.login(ctx); err != nil {
+		writeJSON(w, 502, map[string]any{"error": "Sub2API 管理连接失败"})
+		return
+	}
+	// Serialize with monitor movements so incomplete writes never acquire provenance.
+	a.runner.remediationMu.Lock()
+	defer a.runner.remediationMu.Unlock()
+	account, err := c.probeAccount(ctx, id)
+	if err != nil || account.ID != id {
+		writeJSON(w, 502, map[string]any{"error": "账号状态读取失败"})
+		return
+	}
+	writeJSON(w, 200, a.runner.probes.origin(account))
+}
+
+type ProbeOrigin struct {
+	AccountID      int64   `json:"account_id"`
+	CurrentGroups  []int64 `json:"current_groups"`
+	OriginalGroups []int64 `json:"original_groups"`
+	DegradedGroup  int64   `json:"degraded_group"`
+	Plan           string  `json:"plan"`
+	Status         string  `json:"status"`
+	Provenance     string  `json:"provenance"`
+}
+
+func (p *AccountProber) origin(account probeAccount) ProbeOrigin {
+	cfg := p.store.Config()
+	out := ProbeOrigin{AccountID: account.ID, CurrentGroups: account.GroupIDs, DegradedGroup: cfg.DegradedGroup, Plan: strings.ToLower(strings.TrimSpace(probePlan(account))), Status: "blocked"}
+	if !supportedProbeAccount(account) || !slices.Contains(account.GroupIDs, cfg.DegradedGroup) {
+		return out
+	}
+	p.runner.store.mu.RLock()
+	uncertain := slices.ContainsFunc(p.runner.store.state.Remediations, func(e RemediationEvent) bool {
+		return e.AccountID == account.ID && (e.State == "migrating" || e.State == "uncertain")
+	})
+	p.runner.store.mu.RUnlock()
+	if uncertain {
+		return out
+	}
+	var movement ProbeMovement
+	err := p.store.read(fmt.Sprintf("movements/%d", account.ID), &movement)
+	if err == nil {
+		if movement.AccountID != account.ID || movement.State != "moved" || movement.DegradedGroup != cfg.DegradedGroup || !sameGroupIDs(movement.After, account.GroupIDs) {
+			return out
+		}
+		for _, id := range movement.Before {
+			if id != cfg.DegradedGroup && !slices.Contains(movement.After, id) {
+				out.OriginalGroups = append(out.OriginalGroups, id)
+			}
+		}
+		if len(out.OriginalGroups) > 0 {
+			out.Status, out.Provenance = "ready", "movement"
+		}
+		return out
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return out
+	}
+	if slices.ContainsFunc(cfg.SourceGroups, func(id int64) bool { return slices.Contains(account.GroupIDs, id) }) {
+		return out
+	}
+	out.Status = "unknown"
+	policy := cfg.AccountPolicy
+	if policy != nil && policy.LegacyRestore && slices.Contains([]string{"plus", "business", "team"}, out.Plan) {
+		email := probeAccountEmail(account)
+		if email != "" {
+			dest := policy.DefaultGroup
+			if slices.Contains(policy.Emails, email) {
+				dest = policy.ListGroup
+			}
+			if dest > 0 && slices.Contains(cfg.SourceGroups, dest) {
+				out.OriginalGroups = []int64{dest}
+				out.Status, out.Provenance = "ready", "administrator_email_policy"
+			}
+		}
+	}
+	return out
+}
 
 func (a *App) probeStatus(w http.ResponseWriter, r *http.Request) {
 	p := a.runner.probes
