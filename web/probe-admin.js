@@ -40,7 +40,7 @@ async function loadProbeSettings() {
   document.querySelector('#probe-auto-free').checked = Boolean(c.account_policy?.auto_free)
   document.querySelector('#probe-emails').value = (c.account_policy?.emails || []).join('\n')
   const watchdog = c.watchdog || {}
-  for (const [key, value] of Object.entries({ interval: watchdog.interval_minutes ?? 5, window: watchdog.window_minutes ?? 30, exceeds: watchdog.exceeds ?? 3, cooldown: watchdog.cooldown_minutes ?? 30, reminder: watchdog.reminder_minutes ?? 60, team: watchdog.team_minimum ?? 15, 'zero-team': watchdog.zero_team_minimum ?? 15 })) document.querySelector(`#watchdog-${key}`).value = value
+  for (const [key, value] of Object.entries({ interval: watchdog.interval_minutes ?? 5, window: watchdog.window_minutes ?? 30, exceeds: (watchdog.exceeds ?? 3) + 1, cooldown: watchdog.cooldown_minutes ?? 30, reminder: watchdog.reminder_minutes ?? 60, team: watchdog.team_minimum ?? 15, 'zero-team': watchdog.zero_team_minimum ?? 15 })) document.querySelector(`#watchdog-${key}`).value = value
   for (const [key, value] of Object.entries({ enabled: watchdog.enabled, 'low-enabled': watchdog.low_enabled, 'candy-overload': watchdog.candy_overload ?? true, 'candy-stream': watchdog.candy_stream_error })) document.querySelector(`#watchdog-${key}`).checked = Boolean(value)
   probeGroupChoices(c); renderProbeStatus(data)
   if (!probeView.groups.length) {
@@ -105,7 +105,7 @@ document.querySelector('#probe-form').addEventListener('submit', async event => 
     await request('/api/admin/account-probes', { method: 'PUT', body: JSON.stringify({
       watchdog: {
         enabled: document.querySelector('#watchdog-enabled').checked, low_enabled: document.querySelector('#watchdog-low-enabled').checked,
-        interval_minutes: Number(document.querySelector('#watchdog-interval').value), window_minutes: Number(document.querySelector('#watchdog-window').value), exceeds: Number(document.querySelector('#watchdog-exceeds').value),
+        interval_minutes: Number(document.querySelector('#watchdog-interval').value), window_minutes: Number(document.querySelector('#watchdog-window').value), exceeds: Number(document.querySelector('#watchdog-exceeds').value) - 1,
         cooldown_minutes: Number(document.querySelector('#watchdog-cooldown').value), reminder_minutes: Number(document.querySelector('#watchdog-reminder').value), team_minimum: Number(document.querySelector('#watchdog-team').value), zero_team_minimum: Number(document.querySelector('#watchdog-zero-team').value),
         candy_overload: document.querySelector('#watchdog-candy-overload').checked, candy_stream_error: document.querySelector('#watchdog-candy-stream').checked,
       },

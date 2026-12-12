@@ -148,85 +148,91 @@ func TestOverloadPollingScopeDedupAndLimits(t *testing.T) {
 }
 
 func TestWatchdogMigrationNotificationAndRestart(t *testing.T) {
-	p, f, _, _, cfg := probeHarness(t)
-	w := cfg.watchdog()
-	w.Enabled = true
-	w.LowEnabled = true
-	w.CooldownMinutes = 0
-	cfg.Watchdog = &w
-	f.add(1, "business", 19, 7)
-	f.add(2, "business", 15)
-	f.add(3, "business", 15)
-	now := time.Now().Add(-time.Minute).UTC()
-	notifications := []string{}
-	logs := []overloadLog{}
-	for id, count := range map[int64]int{1: 4, 2: 3, 3: 4} {
-		group := int64(15)
-		if id == 1 {
-			group = 19
-		}
-		for i := range count {
-			logs = append(logs, overloadLog{ID: id*100 + int64(i), AccountID: id, GroupID: group, RequestID: fmt.Sprintf("request-%d-%d", id, i), CreatedAt: now, Message: "server_is_overloaded"})
-		}
-	}
-	f.recovering[3] = true
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/device" {
-			var msg struct {
-				Body string `json:"body"`
-			}
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&msg))
-			notifications = append(notifications, msg.Body)
-			fmt.Fprint(w, `{"code":200}`)
-			return
-		}
-		if r.URL.Path == "/api/v1/admin/ops/upstream-errors" {
-			group, _ := strconv.ParseInt(r.URL.Query().Get("group_id"), 10, 64)
-			rows := []overloadLog{}
-			for _, row := range logs {
-				if row.GroupID == group {
-					rows = append(rows, row)
+	for _, threshold := range []int{3, 0} {
+		t.Run(fmt.Sprintf("exceeds_%d", threshold), func(t *testing.T) {
+			p, f, _, _, cfg := probeHarness(t)
+			w := cfg.watchdog()
+			w.Enabled = true
+			w.Exceeds = threshold
+			require.NoError(t, w.validate())
+			w.LowEnabled = true
+			w.CooldownMinutes = 0
+			cfg.Watchdog = &w
+			f.add(1, "business", 19, 7)
+			f.add(2, "business", 15)
+			f.add(3, "business", 15)
+			now := time.Now().Add(-time.Minute).UTC()
+			notifications := []string{}
+			logs := []overloadLog{}
+			for id, count := range map[int64]int{1: threshold + 1, 2: threshold, 3: threshold + 1} {
+				group := int64(15)
+				if id == 1 {
+					group = 19
+				}
+				for i := range count {
+					logs = append(logs, overloadLog{ID: id*100 + int64(i), AccountID: id, GroupID: group, RequestID: fmt.Sprintf("request-%d-%d", id, i), CreatedAt: now, Message: "server_is_overloaded"})
 				}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": rows, "total": len(rows)}})
-			return
-		}
-		f.server.Config.Handler.ServeHTTP(w, r)
-	}))
-	defer server.Close()
-	p.runner.client = server.Client()
-	cfg.RecoveryURL = server.URL
-	require.NoError(t, p.runner.store.SetRemediationConfig(RemediationConfig{SubURL: server.URL, SubEmail: "admin@example.invalid", SubPassword: "test-admin-password", SubAdminKey: "scoped-key"}))
-	require.NoError(t, p.runner.store.SetBarkURL(server.URL+"/device"))
-	state := WatchdogState{Low: map[int64]WatchdogLowState{}}
-	p.runWatchdog(context.Background(), cfg, state)
-	assert.Equal(t, 1, f.putCount)
-	assert.ElementsMatch(t, []int64{18, 7}, f.accounts[1].GroupIDs)
-	assert.Equal(t, []int64{15}, f.accounts[2].GroupIDs) // exactly three is not >3
-	assert.Equal(t, []int64{15}, f.accounts[3].GroupIDs) // recovery lock wins
-	require.Len(t, notifications, 1)
-	assert.Contains(t, notifications[0], "4 次 overload，已移至降智")
-	assert.Contains(t, notifications[0], "0刀team")
-	assert.Contains(t, notifications[0], "低于 15")
-	assert.NotContains(t, notifications[0], "test-admin-password")
-	events, err := p.store.changes()
-	require.NoError(t, err)
-	require.Len(t, events, 1)
-	assert.Contains(t, events[0].Reason, "累计 4 次 overload")
-	// Simulate a successful candy restore; a new process must not replay old errors.
-	m := ProbeMovement{}
-	require.NoError(t, p.store.read("movements/1", &m))
-	m.State = "restored"
-	m.UpdatedAt = time.Now().UTC()
-	require.NoError(t, p.store.write("movements/1", m))
-	a := f.accounts[1]
-	a.GroupIDs = []int64{19, 7}
-	f.accounts[1] = a
-	restarted, err := newAccountProber(p.runner)
-	require.NoError(t, err)
-	restarted.runWatchdog(context.Background(), cfg, restarted.watchdogStatus())
-	assert.Equal(t, 1, f.putCount)
-	assert.Len(t, notifications, 1) // same low-account / blocked-recovery condition doesn't spam
+			f.recovering[3] = true
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/device" {
+					var msg struct {
+						Body string `json:"body"`
+					}
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&msg))
+					notifications = append(notifications, msg.Body)
+					fmt.Fprint(w, `{"code":200}`)
+					return
+				}
+				if r.URL.Path == "/api/v1/admin/ops/upstream-errors" {
+					group, _ := strconv.ParseInt(r.URL.Query().Get("group_id"), 10, 64)
+					rows := []overloadLog{}
+					for _, row := range logs {
+						if row.GroupID == group {
+							rows = append(rows, row)
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": rows, "total": len(rows)}})
+					return
+				}
+				f.server.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			p.runner.client = server.Client()
+			cfg.RecoveryURL = server.URL
+			require.NoError(t, p.runner.store.SetRemediationConfig(RemediationConfig{SubURL: server.URL, SubEmail: "admin@example.invalid", SubPassword: "test-admin-password", SubAdminKey: "scoped-key"}))
+			require.NoError(t, p.runner.store.SetBarkURL(server.URL+"/device"))
+			state := WatchdogState{Low: map[int64]WatchdogLowState{}}
+			p.runWatchdog(context.Background(), cfg, state)
+			assert.Equal(t, 1, f.putCount)
+			assert.ElementsMatch(t, []int64{18, 7}, f.accounts[1].GroupIDs)
+			assert.Equal(t, []int64{15}, f.accounts[2].GroupIDs) // a count equal to the exclusive threshold does not trigger
+			assert.Equal(t, []int64{15}, f.accounts[3].GroupIDs) // recovery lock wins
+			require.Len(t, notifications, 1)
+			assert.Contains(t, notifications[0], fmt.Sprintf("%d 次 overload，已移至降智", threshold+1))
+			assert.Contains(t, notifications[0], "0刀team")
+			assert.Contains(t, notifications[0], "低于 15")
+			assert.NotContains(t, notifications[0], "test-admin-password")
+			events, err := p.store.changes()
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			assert.Contains(t, events[0].Reason, fmt.Sprintf("累计 %d 次 overload", threshold+1))
+			// Simulate a successful candy restore; a new process must not replay old errors.
+			m := ProbeMovement{}
+			require.NoError(t, p.store.read("movements/1", &m))
+			m.State = "restored"
+			m.UpdatedAt = time.Now().UTC()
+			require.NoError(t, p.store.write("movements/1", m))
+			a := f.accounts[1]
+			a.GroupIDs = []int64{19, 7}
+			f.accounts[1] = a
+			restarted, err := newAccountProber(p.runner)
+			require.NoError(t, err)
+			restarted.runWatchdog(context.Background(), cfg, restarted.watchdogStatus())
+			assert.Equal(t, 1, f.putCount)
+			assert.Len(t, notifications, 1) // same low-account / blocked-recovery condition doesn't spam
+		})
+	}
 }
 
 func TestWatchdogLowThresholdTransitions(t *testing.T) {

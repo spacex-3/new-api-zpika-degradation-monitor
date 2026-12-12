@@ -140,7 +140,7 @@
               <label class="switch-row wide"><input id="watchdog-enabled" type="checkbox" /><span>启用累计 overload 自动隔离并发送 Bark</span></label>
               <label class="field"><span>监控间隔（分钟）</span><input id="watchdog-interval" type="number" min="1" max="60" value="5" required /></label>
               <label class="field"><span>累计窗口（分钟）</span><input id="watchdog-window" type="number" min="1" max="1440" value="30" required /></label>
-              <label class="field"><span>超过多少次 overload 时隔离</span><input id="watchdog-exceeds" type="number" min="1" max="1000" value="3" required /><small>填 3 表示第 4 次触发；同账号同请求去重，成功不清零。</small></label>
+              <label class="field"><span>累计达到多少次 overload 时隔离</span><input id="watchdog-exceeds" type="number" min="1" max="1001" value="4" required /><small>填 1 表示首次触发；同账号同请求去重，成功不清零。</small></label>
               <label class="field"><span>过载隔离最短冷却（分钟）</span><input id="watchdog-cooldown" type="number" min="0" max="1440" value="30" required /><small>冷却后仍需糖果连续通过，且本轮没有请求失败，才能恢复原组。</small></label>
               <label class="switch-row wide"><input id="watchdog-candy-overload" type="checkbox" checked /><span>糖果明确返回过载时立即隔离（需开启上方糖果自动迁组）</span></label>
               <label class="switch-row wide"><input id="watchdog-candy-stream" type="checkbox" /><span>糖果流内 error/failed 也立即隔离（具体错误码不可见，不能确认是 overload）</span></label>

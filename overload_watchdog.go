@@ -38,8 +38,8 @@ func (c ProbeConfig) watchdog() WatchdogConfig {
 	return WatchdogConfig{IntervalMinutes: 5, WindowMinutes: 30, Exceeds: 3, CooldownMinutes: 30, ReminderMinutes: 60, TeamMinimum: 15, ZeroTeamMinimum: 15, CandyOverload: true}
 }
 func (c WatchdogConfig) validate() error {
-	if c.IntervalMinutes < 1 || c.IntervalMinutes > 60 || c.WindowMinutes < c.IntervalMinutes || c.WindowMinutes > 1440 || c.Exceeds < 1 || c.Exceeds > 1000 || c.CooldownMinutes < 0 || c.CooldownMinutes > 1440 || c.ReminderMinutes < 5 || c.ReminderMinutes > 1440 || c.TeamMinimum < 0 || c.TeamMinimum > 10000 || c.ZeroTeamMinimum < 0 || c.ZeroTeamMinimum > 10000 {
-		return errors.New("监控间隔 1–60 分钟；窗口不少于间隔且最多 1440 分钟；超过次数 1–1000；冷却 0–1440 分钟；提醒间隔 5–1440 分钟；数量阈值 0–10000")
+	if c.IntervalMinutes < 1 || c.IntervalMinutes > 60 || c.WindowMinutes < c.IntervalMinutes || c.WindowMinutes > 1440 || c.Exceeds < 0 || c.Exceeds > 1000 || c.CooldownMinutes < 0 || c.CooldownMinutes > 1440 || c.ReminderMinutes < 5 || c.ReminderMinutes > 1440 || c.TeamMinimum < 0 || c.TeamMinimum > 10000 || c.ZeroTeamMinimum < 0 || c.ZeroTeamMinimum > 10000 {
+		return errors.New("监控间隔 1–60 分钟；窗口不少于间隔且最多 1440 分钟；触发次数 1–1001；冷却 0–1440 分钟；提醒间隔 5–1440 分钟；数量阈值 0–10000")
 	}
 	return nil
 }
