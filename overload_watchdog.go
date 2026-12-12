@@ -80,6 +80,13 @@ func (p *AccountProber) watchdogStatus() WatchdogState {
 	}
 	return s
 }
+
+// Scheduler ticks carry small sub-second jitter. Compare wall-clock seconds so
+// the configured interval does not accidentally acquire another 30-second tick.
+func (w WatchdogConfig) due(last, now time.Time) bool {
+	return !now.Truncate(time.Second).Before(last.Truncate(time.Second).Add(time.Duration(w.IntervalMinutes) * time.Minute))
+}
+
 func (p *AccountProber) scheduleWatchdog(ctx context.Context) {
 	if !p.watchdogMu.TryLock() {
 		return
@@ -87,7 +94,7 @@ func (p *AccountProber) scheduleWatchdog(ctx context.Context) {
 	cfg := p.store.Config()
 	w := cfg.watchdog()
 	state := p.watchdogStatus()
-	if (!w.Enabled && !w.LowEnabled) || state.LastError == "监控状态读取失败，未执行" || time.Since(state.LastAttempt) < time.Duration(w.IntervalMinutes)*time.Minute {
+	if (!w.Enabled && !w.LowEnabled) || state.LastError == "监控状态读取失败，未执行" || !w.due(state.LastAttempt, time.Now()) {
 		p.watchdogMu.Unlock()
 		return
 	}

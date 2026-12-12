@@ -268,3 +268,12 @@ func TestWatchdogConfigurationBackwardCompatible(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.Contains(string(raw), `"watchdog"`))
 }
+
+func TestWatchdogIntervalIgnoresSubsecondTickJitter(t *testing.T) {
+	w := WatchdogConfig{IntervalMinutes: 2}
+	last := time.Date(2026, 12, 12, 15, 55, 38, 224907648, time.UTC)
+	assert.False(t, w.due(last, last.Add(119*time.Second)))
+	assert.True(t, w.due(last, time.Date(2026, 12, 12, 15, 57, 38, 221222404, time.UTC)))
+	assert.True(t, w.due(time.Time{}, last))
+	assert.False(t, w.due(last.Add(time.Minute), last))
+}
