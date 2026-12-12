@@ -16,12 +16,13 @@ import (
 )
 
 type AccountProber struct {
-	runner *Runner
-	store  *ProbeStore
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	active string
-	delay  time.Duration
+	runner     *Runner
+	store      *ProbeStore
+	mu         sync.Mutex
+	watchdogMu sync.Mutex
+	cancel     context.CancelFunc
+	active     string
+	delay      time.Duration
 }
 
 func newAccountProber(r *Runner) (*AccountProber, error) {
@@ -175,7 +176,7 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 				slog.Error("probe summary save failed")
 				return
 			}
-			msg := fmt.Sprintf("%s · %d/%d\n正常 %d · 降智 %d · 混合 %d · 失败 %d · 跳过 %d\n耗时 %s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
+			msg := fmt.Sprintf("%s · %d/%d\n正常 %d · 降智 %d · 隔离异常 %d · 混合 %d · 失败 %d · 跳过 %d\n耗时 %s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["overload"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
 			if round.Message != "" {
 				msg += "\n" + round.Message
 			}
@@ -437,6 +438,20 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		record.Reason = "recovery_busy_or_unknown"
 		return
 	}
+	if slices.Contains(account.GroupIDs, config.DegradedGroup) {
+		p.runner.remediationMu.Lock()
+		var movement ProbeMovement
+		movementErr := p.store.read(fmt.Sprintf("movements/%d", account.ID), &movement)
+		p.runner.remediationMu.Unlock()
+		if movementErr != nil && !errors.Is(movementErr, os.ErrNotExist) {
+			record.Reason = "movement_read_failed"
+			return
+		}
+		if movement.State == "moved" && movement.RestoreNotBefore.After(time.Now()) {
+			record.Reason = "isolation_cooling"
+			return
+		}
+	}
 	record.Outcome = "running"
 	// Take a durable account snapshot before sending any paid model request.
 	if err = save(); err != nil {
@@ -482,6 +497,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		requiredPasses = config.RestorePasses
 	}
 	consecutivePasses, wrong, correct := 0, 0, 0
+	hadFailure := false
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			record.Outcome = "retesting"
@@ -499,6 +515,37 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 			return
 		}
 		record.Reason = result.Category
+		if !result.Complete {
+			hadFailure = true
+		}
+		if reason := result.isolationReason(config.watchdog()); reason != "" {
+			record.Outcome, record.Reason = "overload", reason
+			needsCredentialCheck = false
+			// Generic stream failures may conceal OAuth errors. Preserve the existing
+			// credential-review handoff before applying optional broad isolation.
+			if result.Category == "error" || result.Category == "failed" {
+				record.CredentialCheck = &ProbeCredentialCheck{AccountID: account.ID, Status: "pending"}
+				if err = save(); err != nil {
+					return
+				}
+				check := recovery.checkCredentials(ctx, account.ID, roundID, record.Groups)
+				record.CredentialCheck = &check
+				if !slices.Contains([]string{"healthy", "non_auth_error"}, check.Status) {
+					record.Outcome = "unknown"
+					record.ActionMessage = check.message()
+					return
+				}
+			}
+			if err = save(); err != nil {
+				return
+			}
+			if !degraded && config.AutoMigrate {
+				p.runner.remediationMu.Lock()
+				record.Action, record.ActionMessage = p.moveWithReason(ctx, c, recovery, config, roundID, account, false, reason)
+				p.runner.remediationMu.Unlock()
+			}
+			return
+		}
 		if result.Category == "busy" || result.Category == "account_changed" || result.Category == "recovery_busy_or_unknown" {
 			record.Outcome = "skipped"
 			return
@@ -516,7 +563,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 			record.Outcome = "unknown"
 			return
 		}
-		if wrong == 0 && consecutivePasses >= requiredPasses {
+		if wrong == 0 && consecutivePasses >= requiredPasses && !(degraded && hadFailure) {
 			record.Outcome = "pass"
 			break
 		}
@@ -557,8 +604,14 @@ func safeAccountName(name string) string {
 	return name
 }
 func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery *recoveryClient, cfg ProbeConfig, evidence string, tested probeAccount, restore bool) (string, string) {
-	toFree := cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree && probePlan(tested) == "free" && !tested.PlanCheckedAt.IsZero()
-	idle, err := recovery.idleForPlan(ctx, tested.ID, toFree)
+	return p.moveWithReason(ctx, c, recovery, cfg, evidence, tested, restore, "")
+}
+
+// All writers hold remediationMu and share the same durable movement journal.
+func (p *AccountProber) moveWithReason(ctx context.Context, c *remediationClient, recovery *recoveryClient, cfg ProbeConfig, evidence string, tested probeAccount, restore bool, isolationReason string) (string, string) {
+	isolation := isolationReason != "" && !restore
+	toFree := !isolation && cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree && probePlan(tested) == "free" && !tested.PlanCheckedAt.IsZero()
+	idle, err := recovery.idleForPlan(ctx, tested.ID, toFree || isolation)
 	if err != nil || !idle {
 		return "skipped", "恢复状态不确定或正在恢复，本轮不移组"
 	}
@@ -566,12 +619,15 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 	if err != nil {
 		return "skipped", "迁移前账号读取失败"
 	}
-	if cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree {
+	if !isolation && cfg.AccountPolicy != nil && cfg.AccountPolicy.AutoFree {
 		if err = c.observeProbePlan(ctx, &current); err != nil || probePlan(current) != probePlan(tested) {
 			return "skipped", "套餐查询失败或套餐发生变化，本轮不移组"
 		}
 	}
 	eligible := eligibleProbe(current, cfg) == ""
+	if isolation {
+		eligible = supportedProbeAccount(current) && current.Status == "active" && slices.ContainsFunc(cfg.SourceGroups, func(id int64) bool { return slices.Contains(current.GroupIDs, id) })
+	}
 	if toFree {
 		eligible = supportedProbeAccount(current) && current.Status == "active" && (slices.Contains(current.GroupIDs, cfg.DegradedGroup) || slices.ContainsFunc(cfg.SourceGroups, func(id int64) bool { return slices.Contains(current.GroupIDs, id) }))
 	}
@@ -626,6 +682,9 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 		if err != nil || previous.AccountID != current.ID || previous.State != "moved" || previous.DegradedGroup != cfg.DegradedGroup || !sameGroupIDs(previous.After, current.GroupIDs) {
 			return "skipped", "缺少可信原分组记录或分组被手动调整，不自动恢复"
 		}
+		if previous.RestoreNotBefore.After(time.Now()) {
+			return "skipped", "隔离冷却尚未结束，待下轮通过后恢复"
+		}
 		after = slices.Clone(previous.Before)
 		state = "restoring"
 		movement = previous
@@ -652,11 +711,16 @@ func (p *AccountProber) move(ctx context.Context, c *remediationClient, recovery
 	}
 	// The plan query can take time. Re-read state immediately before the write.
 	latest, readErr := c.probeAccount(ctx, current.ID)
-	idle, recoveryErr := recovery.idleForPlan(ctx, current.ID, toFree)
+	idle, recoveryErr := recovery.idleForPlan(ctx, current.ID, toFree || isolation)
 	if readErr != nil || recoveryErr != nil || !idle || !sameGroupIDs(latest.GroupIDs, current.GroupIDs) || latest.Status != current.Status || latest.Schedulable != current.Schedulable || latest.Credentials.Plan != current.Credentials.Plan || (!current.UpdatedAt.IsZero() && !latest.UpdatedAt.Equal(current.UpdatedAt)) {
 		return "skipped", "写入前账号或恢复状态已变化，本轮不移组"
 	}
 	reason := "存在完整错答且本轮没有正确答案"
+	if isolation {
+		reason = isolationReason
+		movement.Provenance = "overload_isolation"
+		movement.RestoreNotBefore = time.Now().UTC().Add(time.Duration(cfg.watchdog().CooldownMinutes) * time.Minute)
+	}
 	if restore {
 		reason = "连续正确答案达到恢复条件"
 		if movement.Provenance == "administrator_email_policy" {

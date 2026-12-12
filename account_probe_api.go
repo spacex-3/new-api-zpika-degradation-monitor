@@ -125,7 +125,7 @@ func (a *App) probeStatus(w http.ResponseWriter, r *http.Request) {
 	for i := range rounds {
 		rounds[i].AccountIDs = nil
 	}
-	writeJSON(w, 200, map[string]any{"config": c, "recovery_configured": configured, "active": p.status(), "rounds": rounds})
+	writeJSON(w, 200, map[string]any{"config": c, "recovery_configured": configured, "active": p.status(), "rounds": rounds, "watchdog_status": p.watchdogStatus()})
 }
 func (a *App) updateProbes(w http.ResponseWriter, r *http.Request) {
 	var input struct {
@@ -144,7 +144,19 @@ func (a *App) updateProbes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.auth.clearAttempts(r)
+	watchdog := input.ProbeConfig.watchdog()
+	if watchdog.Enabled || watchdog.LowEnabled {
+		if _, ok := a.store.BarkURL(); !ok {
+			writeJSON(w, 400, map[string]any{"error": "请先配置 Bark 地址"})
+			return
+		}
+	}
 	p := a.runner.probes
+	if !p.watchdogMu.TryLock() {
+		writeJSON(w, 409, map[string]any{"error": "错误监控正在运行，请稍后保存"})
+		return
+	}
+	defer p.watchdogMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.active != "" {

@@ -136,6 +136,20 @@
               <label class="field wide"><span>历史归属邮箱清单（每行一个）</span><textarea id="probe-emails" rows="6" autocomplete="off" spellcheck="false"></textarea><small>仅管理员可见，加密保存。精确匹配邮箱，忽略大小写；已有可信迁移记录优先，手工改组或未确认写入不会被覆盖。</small></label>
               <label class="switch-row wide"><input id="probe-auto-free" type="checkbox" /><span>每轮读取实时套餐，将已确认 Free 且状态正常的账号移入 Free 组</span></label>
               <label class="field"><span>Free 目标分组</span><select id="probe-free-group"><option value="">请选择分组</option></select><small>套餐查询失败、身份不符或恢复状态不明时不移组；Free 不执行糖果检测。</small></label>
+              <div class="wide"><h3>过载隔离与账号数量监控</h3><p>全天按间隔读取所选来源组的近期日志，不调用模型。来源组、降智组和恢复服务沿用上方配置。迁组与糖果自动迁组开关独立。</p></div>
+              <label class="switch-row wide"><input id="watchdog-enabled" type="checkbox" /><span>启用累计 overload 自动隔离并发送 Bark</span></label>
+              <label class="field"><span>监控间隔（分钟）</span><input id="watchdog-interval" type="number" min="1" max="60" value="5" required /></label>
+              <label class="field"><span>累计窗口（分钟）</span><input id="watchdog-window" type="number" min="1" max="1440" value="30" required /></label>
+              <label class="field"><span>超过多少次 overload 时隔离</span><input id="watchdog-exceeds" type="number" min="1" max="1000" value="3" required /><small>填 3 表示第 4 次触发；同账号同请求去重，成功不清零。</small></label>
+              <label class="field"><span>过载隔离最短冷却（分钟）</span><input id="watchdog-cooldown" type="number" min="0" max="1440" value="30" required /><small>冷却后仍需糖果连续通过，且本轮没有请求失败，才能恢复原组。</small></label>
+              <label class="switch-row wide"><input id="watchdog-candy-overload" type="checkbox" checked /><span>糖果明确返回过载时立即隔离（需开启上方糖果自动迁组）</span></label>
+              <label class="switch-row wide"><input id="watchdog-candy-stream" type="checkbox" /><span>糖果流内 error/failed 也立即隔离（具体错误码不可见，不能确认是 overload）</span></label>
+              <p class="wide">当前 Sub2API 接口会隐藏流内具体错误码。普通 503、超时、401 不会仅因这一开关被当成过载；401 仍走凭证复核与恢复。</p>
+              <label class="switch-row wide"><input id="watchdog-low-enabled" type="checkbox" /><span>启用 team / 0刀team 可用数量不足 Bark 告警</span></label>
+              <label class="field"><span>team 可用数量低于</span><input id="watchdog-team" type="number" min="0" max="10000" value="15" required /></label>
+              <label class="field"><span>0刀team 可用数量低于</span><input id="watchdog-zero-team" type="number" min="0" max="10000" value="15" required /><small>填 0 关闭该组告警。统计全部账号，不受上方糖果套餐过滤影响。</small></label>
+              <label class="field"><span>持续不足 / 监控异常提醒间隔（分钟）</span><input id="watchdog-reminder" type="number" min="5" max="1440" value="60" required /><small>跌破阈值时通知，恢复时再通知；正常轮询不发送。</small></label>
+              <p id="watchdog-status" class="wide" role="status"></p>
               <label class="field"><span>401 恢复服务 HTTPS 根地址</span><input id="probe-recovery-url" type="url" autocomplete="off" /></label>
               <label class="field"><span>恢复服务用户名</span><input id="probe-recovery-user" autocomplete="off" /></label>
               <label class="field"><span>恢复服务密码</span><input id="probe-recovery-password" type="password" autocomplete="new-password" /></label>

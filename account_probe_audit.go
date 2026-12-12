@@ -166,7 +166,7 @@ func (a *App) exportProbeChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func probeNeedsAlert(record ProbeRecord) bool {
-	return record.Outcome == "unknown" || record.CredentialCheck != nil || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
+	return record.Outcome == "overload" || record.Outcome == "unknown" || record.CredentialCheck != nil || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
 }
 func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, groups []subGroup) error {
 	if len(records) == 0 {
@@ -187,10 +187,16 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, g
 	}
 	policy := p.store.Config()
 	for _, rec := range records {
-		label := map[string]string{"confirmed_incorrect": "降智", "unknown": "请求失败", "mixed": "结果混合"}[rec.Outcome]
+		label := map[string]string{"confirmed_incorrect": "降智", "unknown": "请求失败", "mixed": "结果混合", "overload": "过载/流错误隔离"}[rec.Outcome]
 		switch rec.Action {
 		case "moved":
 			label = "降智，已移组"
+			if rec.Outcome == "overload" {
+				label = "过载，已移组"
+				if strings.Contains(rec.Reason, "具体错误码不可见") {
+					label = "流错误，已移组"
+				}
+			}
 		case "restored":
 			label = "已恢复原组"
 		case "moved_free":

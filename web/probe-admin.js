@@ -1,13 +1,13 @@
 const probeView = { config: null, groups: [], round: '', page: 1 }
 const probeLabels = {
-  pass: '通过', confirmed_incorrect: '确认降智', mixed: '复测混合', unknown: '未知', skipped: '跳过',
+  overload: '过载/流错误隔离', pass: '通过', confirmed_incorrect: '确认降智', mixed: '复测混合', unknown: '未知', skipped: '跳过',
   pending: '等待/检测中', not_tested: '未完成（下轮重新评估）', running: '检测中', completed: '已完成',
   failed: '失败', interrupted: '已中断', moved: '已移至降智', restored: '已恢复', uncertain: '写入未确认',
   retesting: '复测中', free: '已确认 Free', moved_free: '已移至 Free', plan_lookup_failed: '实时套餐查询失败', error: '上游流内错误', incorrect: '错答', none: '无需通知', sent: '已发送',
   plan_filtered: '套餐不在检测范围', plan_unknown: '套餐未知', account_unavailable: '账号不可调度',
   account_expired: '账号到期', rate_limited: '限流中', account_cooling: '冷却中', group_changed: '来源组已变化',
   recovery_busy_or_unknown: '恢复中或恢复状态未知，本轮跳过', recovery_status_unavailable: '恢复状态读取失败',
-  busy: '账号忙碌', unsupported_account: '账号类型不支持', account_changed: '账号配置已变化',
+  isolation_cooling: '隔离冷却中，结束后再检测', movement_read_failed: '迁移记录读取失败', busy: '账号忙碌', unsupported_account: '账号类型不支持', account_changed: '账号配置已变化',
 }
 function probeLabel(value) { return probeLabels[value] || value || '' }
 function probeNode(tag, text) { const node = document.createElement(tag); node.textContent = text; return node }
@@ -39,6 +39,9 @@ async function loadProbeSettings() {
   document.querySelector('#probe-legacy-restore').checked = Boolean(c.account_policy?.legacy_restore)
   document.querySelector('#probe-auto-free').checked = Boolean(c.account_policy?.auto_free)
   document.querySelector('#probe-emails').value = (c.account_policy?.emails || []).join('\n')
+  const watchdog = c.watchdog || {}
+  for (const [key, value] of Object.entries({ interval: watchdog.interval_minutes ?? 5, window: watchdog.window_minutes ?? 30, exceeds: watchdog.exceeds ?? 3, cooldown: watchdog.cooldown_minutes ?? 30, reminder: watchdog.reminder_minutes ?? 60, team: watchdog.team_minimum ?? 15, 'zero-team': watchdog.zero_team_minimum ?? 15 })) document.querySelector(`#watchdog-${key}`).value = value
+  for (const [key, value] of Object.entries({ enabled: watchdog.enabled, 'low-enabled': watchdog.low_enabled, 'candy-overload': watchdog.candy_overload ?? true, 'candy-stream': watchdog.candy_stream_error })) document.querySelector(`#watchdog-${key}`).checked = Boolean(value)
   probeGroupChoices(c); renderProbeStatus(data)
   if (!probeView.groups.length) {
     try {
@@ -52,6 +55,8 @@ async function loadProbeStatus() {
   const data = await request('/api/admin/account-probes'); renderProbeStatus(data)
 }
 function renderProbeStatus(data) {
+  const monitor = data.watchdog_status || {}
+  document.querySelector('#watchdog-status').textContent = `监控最近尝试 ${formatDate(monitor.last_attempt)} · 最近成功 ${formatDate(monitor.last_success)} · Bark ${probeLabel(monitor.notification) || '暂无'}${monitor.last_error ? ` · ${monitor.last_error}` : ''}${monitor.last_message ? ` · 最近通知：${monitor.last_message}` : ''}`
   document.querySelector('#probe-status').textContent = `${data.active ? `运行中 ${data.active}` : '当前空闲'} · 下次 ${formatDate(data.config.next_run_at)} · 恢复服务${data.recovery_configured ? '已配置' : '未配置'}${data.config.last_skipped_at?.startsWith('0001') ? '' : ` · 上轮未结束跳过 ${formatDate(data.config.last_skipped_at)}`}`
   document.querySelector('#probe-run').disabled = Boolean(data.active)
   document.querySelector('#probe-stop').disabled = !data.active
@@ -98,6 +103,12 @@ document.querySelector('#probe-form').addEventListener('submit', async event => 
   const checked = id => document.querySelector(`#probe-${id}`).checked
   try {
     await request('/api/admin/account-probes', { method: 'PUT', body: JSON.stringify({
+      watchdog: {
+        enabled: document.querySelector('#watchdog-enabled').checked, low_enabled: document.querySelector('#watchdog-low-enabled').checked,
+        interval_minutes: Number(document.querySelector('#watchdog-interval').value), window_minutes: Number(document.querySelector('#watchdog-window').value), exceeds: Number(document.querySelector('#watchdog-exceeds').value),
+        cooldown_minutes: Number(document.querySelector('#watchdog-cooldown').value), reminder_minutes: Number(document.querySelector('#watchdog-reminder').value), team_minimum: Number(document.querySelector('#watchdog-team').value), zero_team_minimum: Number(document.querySelector('#watchdog-zero-team').value),
+        candy_overload: document.querySelector('#watchdog-candy-overload').checked, candy_stream_error: document.querySelector('#watchdog-candy-stream').checked,
+      },
       account_policy: { legacy_restore: checked('legacy-restore'), list_group: Number(value('list-group')), default_group: Number(value('default-group')), emails: value('emails').split(/[\s,，;；]+/).filter(Boolean), auto_free: checked('auto-free'), free_group: Number(value('free-group')) },
       enabled: checked('enabled'), auto_migrate: checked('migrate'), test_degraded: checked('test-degraded'), auto_restore: checked('restore'), restore_passes: Number(value('restore-passes')),
       source_groups: [...document.querySelector('#probe-sources').selectedOptions].map(option => Number(option.value)), degraded_group: Number(value('degraded')),

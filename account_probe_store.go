@@ -26,6 +26,7 @@ type ProbeAccountPolicy struct {
 }
 
 type ProbeConfig struct {
+	Watchdog         *WatchdogConfig     `json:"watchdog,omitempty"`
 	AccountPolicy    *ProbeAccountPolicy `json:"account_policy,omitempty"`
 	Enabled          bool                `json:"enabled"`
 	AutoMigrate      bool                `json:"auto_migrate"`
@@ -83,15 +84,16 @@ type ProbeRecord struct {
 // It takes precedence over the optional administrator email policy for legacy
 // accounts. Manual changes and uncertain writes never acquire inferred provenance.
 type ProbeMovement struct {
-	EventID       string    `json:"event_id,omitempty"`
-	AccountID     int64     `json:"account_id"`
-	EvidenceID    string    `json:"evidence_id"`
-	Provenance    string    `json:"provenance,omitempty"`
-	Before        []int64   `json:"before"`
-	After         []int64   `json:"after"`
-	State         string    `json:"state"`
-	DegradedGroup int64     `json:"degraded_group"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	RestoreNotBefore time.Time `json:"restore_not_before,omitempty"`
+	EventID          string    `json:"event_id,omitempty"`
+	AccountID        int64     `json:"account_id"`
+	EvidenceID       string    `json:"evidence_id"`
+	Provenance       string    `json:"provenance,omitempty"`
+	Before           []int64   `json:"before"`
+	After            []int64   `json:"after"`
+	State            string    `json:"state"`
+	DegradedGroup    int64     `json:"degraded_group"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 type ProbeStore struct {
 	mu     sync.Mutex
@@ -190,6 +192,8 @@ func (p *ProbeStore) Config() ProbeConfig {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := p.config
+	w := c.watchdog()
+	c.Watchdog = &w
 	c.SourceGroups = slices.Clone(c.SourceGroups)
 	c.Plans = slices.Clone(c.Plans)
 	if c.AccountPolicy != nil {
@@ -202,6 +206,14 @@ func (p *ProbeStore) Config() ProbeConfig {
 func (p *ProbeStore) setConfig(input ProbeConfig) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if input.Watchdog == nil {
+		input.Watchdog = p.config.Watchdog
+	}
+	w := input.watchdog()
+	if err := w.validate(); err != nil {
+		return err
+	}
+	input.Watchdog = &w
 	if input.AccountPolicy == nil {
 		input.AccountPolicy = p.config.AccountPolicy
 	}
@@ -272,7 +284,7 @@ func (p *ProbeStore) setConfig(input ProbeConfig) error {
 	if input.AutoRestore && !input.TestDegraded {
 		return errors.New("自动恢复需开启降智组检测")
 	}
-	if input.Enabled && (len(input.SourceGroups) == 0 || input.DegradedGroup <= 0 || input.RecoveryURL == "" || input.RecoveryUser == "" || input.RecoveryPassword == "") {
+	if (input.Enabled || w.Enabled) && (len(input.SourceGroups) == 0 || input.DegradedGroup <= 0 || input.RecoveryURL == "" || input.RecoveryUser == "" || input.RecoveryPassword == "") {
 		return errors.New("启用前请选择来源/降智分组并配置恢复服务，以跳过恢复中的账号")
 	}
 	input.NextRunAt = p.config.NextRunAt

@@ -70,7 +70,7 @@ func safeProbeCategory(category string) string {
 	if category == "" {
 		return ""
 	}
-	if slices.Contains([]string{"upstream_auth", "upstream_rate_limit", "upstream_error", "transport_error", "timeout", "cancelled", "error", "failed", "incomplete", "credential_expired", "credential_unavailable", "unsupported_account", "output_limit", "stream_limit", "parse_error"}, category) {
+	if slices.Contains([]string{"upstream_overload", "server_is_overloaded", "upstream_auth", "upstream_rate_limit", "upstream_error", "transport_error", "timeout", "cancelled", "error", "failed", "incomplete", "credential_expired", "credential_unavailable", "unsupported_account", "output_limit", "stream_limit", "parse_error"}, category) {
 		return category
 	}
 	return "upstream_failure"

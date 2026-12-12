@@ -136,6 +136,7 @@ func (r *Runner) StartScheduler(ctx context.Context) {
 			r.scheduleDue()
 			r.scheduleSubReport(ctx)
 			if r.probes != nil {
+				r.probes.scheduleWatchdog(ctx)
 				if _, err := r.probes.start(ctx, true); err != nil {
 					slog.Warn("account probe schedule failed")
 				}
