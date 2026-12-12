@@ -64,18 +64,19 @@ type ProbeRound struct {
 	Rechecks         []string       `json:"rechecks,omitempty"`
 }
 type ProbeRecord struct {
-	AccountID     int64          `json:"account_id"`
-	Name          string         `json:"name"`
-	PlanCheckedAt time.Time      `json:"plan_checked_at,omitempty"`
-	Notification  string         `json:"notification,omitempty"`
-	Plan          string         `json:"plan"`
-	Groups        []int64        `json:"groups"`
-	Outcome       string         `json:"outcome"`
-	Reason        string         `json:"reason,omitempty"`
-	Attempts      []ProbeAttempt `json:"attempts"`
-	Action        string         `json:"action,omitempty"`
-	ActionMessage string         `json:"action_message,omitempty"`
-	FinishedAt    time.Time      `json:"finished_at"`
+	CredentialCheck *ProbeCredentialCheck `json:"credential_check,omitempty"`
+	AccountID       int64                 `json:"account_id"`
+	Name            string                `json:"name"`
+	PlanCheckedAt   time.Time             `json:"plan_checked_at,omitempty"`
+	Notification    string                `json:"notification,omitempty"`
+	Plan            string                `json:"plan"`
+	Groups          []int64               `json:"groups"`
+	Outcome         string                `json:"outcome"`
+	Reason          string                `json:"reason,omitempty"`
+	Attempts        []ProbeAttempt        `json:"attempts"`
+	Action          string                `json:"action,omitempty"`
+	ActionMessage   string                `json:"action_message,omitempty"`
+	FinishedAt      time.Time             `json:"finished_at"`
 }
 
 // The latest owned movement is kept separately from expiring probe history.

@@ -166,7 +166,7 @@ func (a *App) exportProbeChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func probeNeedsAlert(record ProbeRecord) bool {
-	return record.Outcome == "unknown" || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
+	return record.Outcome == "unknown" || record.CredentialCheck != nil || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
 }
 func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, groups []subGroup) error {
 	if len(records) == 0 {
@@ -199,6 +199,9 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, g
 			label = "移组待核对"
 		case "skipped":
 			label += "，未移组"
+		}
+		if rec.CredentialCheck != nil {
+			label += "，" + rec.CredentialCheck.message()
 		}
 		name := safeAccountName(rec.Name)
 		name = sanitizeFailureDetail(name, cfg.SubURL, cfg.SubPassword, cfg.SubAdminKey, cfg.NewToken, policy.RecoveryPassword)

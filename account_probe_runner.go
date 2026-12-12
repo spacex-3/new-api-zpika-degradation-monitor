@@ -303,9 +303,12 @@ func persistRoundError(s *ProbeStore, r ProbeRound, prior error) error {
 	}
 	return prior
 }
-func eligibleProbe(a probeAccount, c ProbeConfig) string {
+func probeScope(a probeAccount, c ProbeConfig) string {
 	if !supportedProbeAccount(a) {
 		return "unsupported_account"
+	}
+	if !(c.TestDegraded && slices.Contains(a.GroupIDs, c.DegradedGroup)) && !slices.ContainsFunc(c.SourceGroups, func(id int64) bool { return slices.Contains(a.GroupIDs, id) }) {
+		return "group_changed"
 	}
 	legacyPaid := c.AccountPolicy != nil && c.AccountPolicy.LegacyRestore && c.TestDegraded && slices.Contains(a.GroupIDs, c.DegradedGroup) && slices.Contains([]string{"plus", "business", "team"}, probePlan(a))
 	if len(c.Plans) > 0 && !legacyPaid {
@@ -315,6 +318,12 @@ func eligibleProbe(a probeAccount, c ProbeConfig) string {
 		if !slices.Contains(c.Plans, probePlan(a)) {
 			return "plan_filtered"
 		}
+	}
+	return ""
+}
+func eligibleProbe(a probeAccount, c ProbeConfig) string {
+	if reason := probeScope(a, c); reason != "" {
+		return reason
 	}
 	if a.Status != "active" || !a.Schedulable {
 		return "account_unavailable"
@@ -329,19 +338,25 @@ func eligibleProbe(a probeAccount, c ProbeConfig) string {
 	if a.OverloadUntil != nil && a.OverloadUntil.After(now) || a.TempUnschedulableUntil != nil && a.TempUnschedulableUntil.After(now) {
 		return "account_cooling"
 	}
-	if c.TestDegraded && slices.Contains(a.GroupIDs, c.DegradedGroup) {
-		return ""
-	}
-	if slices.ContainsFunc(c.SourceGroups, func(id int64) bool { return slices.Contains(a.GroupIDs, id) }) {
-		return ""
-	}
-	return "group_changed"
+	return ""
 }
 func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recovery *recoveryClient, config ProbeConfig, roundID string, snapshot probeAccount) (record ProbeRecord, err error) {
 	record = ProbeRecord{AccountID: snapshot.ID, Name: snapshot.Name, Groups: slices.Clone(snapshot.GroupIDs), Outcome: "skipped", Attempts: []ProbeAttempt{}}
 	path := fmt.Sprintf("rounds/%s/%d", roundID, snapshot.ID)
+	needsCredentialCheck := false
 	save := func() error { return p.store.write(path, record) }
 	defer func() {
+		if needsCredentialCheck && ctx.Err() == nil && err == nil && !slices.Contains([]string{"confirmed_incorrect", "pass", "skipped"}, record.Outcome) {
+			// Persist intent before sending; interrupted rounds never replay the POST.
+			record.CredentialCheck = &ProbeCredentialCheck{AccountID: snapshot.ID, Status: "pending"}
+			if saveErr := save(); saveErr != nil {
+				err = errors.New("凭证复核记录保存失败")
+				return
+			}
+			check := recovery.checkCredentials(ctx, snapshot.ID, roundID, record.Groups)
+			record.CredentialCheck = &check
+			record.ActionMessage = check.message()
+		}
 		record.FinishedAt = time.Now().UTC()
 		if saveErr := save(); saveErr != nil {
 			err = errors.New("账号证据保存失败")
@@ -356,6 +371,26 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	record.Name = safeAccountName(account.Name)
 	record.Groups = slices.Clone(account.GroupIDs)
 	record.Plan = probePlan(account)
+	// Respect group/plan/type filters, but don't silently discard auth-error accounts.
+	// Free-plan observation below retains its existing broader plan coverage.
+	if scope := probeScope(account, config); scope == "unsupported_account" || scope == "group_changed" {
+		record.Reason = scope
+		return
+	}
+	recoveryState, recoveryErr := recovery.accountState(ctx, account.ID)
+	if recoveryErr != nil {
+		record.Reason = "recovery_status_unavailable"
+		err = recoveryErr
+		return
+	}
+	if recoveryState != "healthy" && recoveryState != "rate_limited" {
+		needsCredentialCheck = probeScope(account, config) == "" && slices.Contains([]string{"auth_failed", "account_error", "observed", "unknown", "automation_blocked"}, recoveryState)
+		record.Reason = "recovery_busy_or_unknown"
+		if needsCredentialCheck {
+			record.Outcome, record.Reason = "unknown", "credential_review_required"
+		}
+		return
+	}
 	if config.AccountPolicy != nil && config.AccountPolicy.AutoFree && supportedProbeAccount(account) && account.Status == "active" {
 		idle, checkErr := recovery.idleForPlan(ctx, account.ID, true)
 		if checkErr != nil || !idle {
@@ -365,6 +400,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		if checkErr = c.observeProbePlan(ctx, &account); checkErr != nil {
 			record.Outcome = "unknown"
 			record.Reason = "plan_lookup_failed"
+			needsCredentialCheck = probeScope(account, config) == ""
 			return
 		}
 		record.Plan = probePlan(account)
@@ -385,6 +421,10 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 	}
 	if reason := eligibleProbe(account, config); reason != "" {
 		record.Reason = reason
+		needsCredentialCheck = reason == "account_unavailable" && slices.Contains([]string{"error", "active"}, account.Status)
+		if needsCredentialCheck {
+			record.Outcome = "unknown"
+		}
 		return
 	}
 	idle, readErr := recovery.idle(ctx, account.ID)
@@ -408,14 +448,28 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 			return ProbeAttempt{Grade: "unknown", Category: "account_read_failed"}
 		}
 		fresh.ObservedPlan = account.ObservedPlan
-		if reason := eligibleProbe(fresh, config); reason != "" || !sameGroupIDs(fresh.GroupIDs, account.GroupIDs) || fresh.Credentials.Plan != account.Credentials.Plan {
+		if !sameGroupIDs(fresh.GroupIDs, account.GroupIDs) || fresh.Credentials.Plan != account.Credentials.Plan {
 			return ProbeAttempt{Grade: "unknown", Category: "account_changed"}
 		}
-		idle, checkErr := recovery.idle(ctx, account.ID)
-		if checkErr != nil || !idle {
+		if reason := eligibleProbe(fresh, config); reason != "" {
+			if reason == "account_unavailable" && fresh.Status == "error" {
+				needsCredentialCheck = true
+				return ProbeAttempt{Grade: "unknown", Category: "credential_review_required"}
+			}
+			return ProbeAttempt{Grade: "unknown", Category: "account_changed"}
+		}
+		state, checkErr := recovery.accountState(ctx, account.ID)
+		if checkErr != nil || state != "healthy" {
+			if checkErr == nil && slices.Contains([]string{"auth_failed", "account_error", "observed", "unknown", "automation_blocked"}, state) {
+				needsCredentialCheck = true
+				return ProbeAttempt{Grade: "unknown", Category: "credential_review_required"}
+			}
 			return ProbeAttempt{Grade: "unknown", Category: "recovery_busy_or_unknown"}
 		}
 		a := c.probe(ctx, account.ID, config.Model, config.Effort)
+		if !a.Complete && !slices.Contains([]string{"busy", "cancelled", "concurrency_unavailable", "identity_mismatch", "unsupported_account"}, a.Category) {
+			needsCredentialCheck = true
+		}
 		record.Attempts = append(record.Attempts, a)
 		if saveErr := save(); saveErr != nil {
 			err = saveErr
@@ -458,7 +512,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 		if result.Grade == "incorrect" {
 			wrong++
 		}
-		if result.fatal() || slices.Contains([]string{"upstream_auth", "credential_expired", "credential_unavailable"}, result.Category) {
+		if result.fatal() || slices.Contains([]string{"upstream_auth", "credential_expired", "credential_unavailable", "credential_review_required"}, result.Category) {
 			record.Outcome = "unknown"
 			return
 		}

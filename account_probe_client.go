@@ -355,6 +355,52 @@ type recoveryClient struct {
 	http        *http.Client
 }
 
+type ProbeCredentialCheck struct {
+	AccountID      int64  `json:"account_id"`
+	Status         string `json:"status"`
+	Classification string `json:"classification,omitempty"`
+}
+
+func (check ProbeCredentialCheck) message() string {
+	switch check.Status {
+	case "queued", "already_queued":
+		return "凭证失效，已交恢复"
+	case "healthy":
+		return "凭证复核正常"
+	case "busy":
+		return "恢复处理中，跳过复核"
+	case "material_blocked", "automation_blocked":
+		return "凭证失效，恢复需人工处理"
+	case "terminal_account":
+		return "账号已停用或替换"
+	case "non_auth_error":
+		return "复核为非认证错误"
+	case "policy_disabled":
+		return "来源组未开启自动重登"
+	case "account_changed":
+		return "账号分组已变化，未恢复"
+	default:
+		return "凭证复核未确认，待下轮重查"
+	}
+}
+
+func (c *recoveryClient) checkCredentials(ctx context.Context, id int64, evidence string, groups []int64) ProbeCredentialCheck {
+	var result ProbeCredentialCheck
+	client := *c.http
+	client.Timeout = 90 * time.Second
+	copy := *c
+	copy.http = &client
+	_, err := copy.request(ctx, http.MethodPost, "/api/v1/accounts/"+strconv.FormatInt(id, 10)+"/credential-check", map[string]any{"evidence_id": evidence, "expected_group_ids": groups}, &result)
+	allowed := []string{"healthy", "queued", "already_queued", "busy", "terminal_account", "material_blocked", "automation_blocked", "non_auth_error", "unconfirmed", "check_failed", "account_changed", "unknown_account", "policy_disabled"}
+	if err != nil || result.AccountID != id || !slices.Contains(allowed, result.Status) {
+		return ProbeCredentialCheck{AccountID: id, Status: "check_failed"}
+	}
+	if !slices.Contains([]string{"401_AUTH_FAILURE", "429_RATE_LIMIT", "403_PERMISSION", "NETWORK_ERROR", "ACCOUNT_ERROR", "UNKNOWN"}, result.Classification) {
+		result.Classification = ""
+	}
+	return result
+}
+
 func (c *recoveryClient) request(ctx context.Context, method, path string, body any, output any) (int, error) {
 	var data []byte
 	if body != nil {
@@ -403,6 +449,10 @@ func (c *recoveryClient) idle(ctx context.Context, id int64) (bool, error) {
 	return c.idleForPlan(ctx, id, false)
 }
 func (c *recoveryClient) idleForPlan(ctx context.Context, id int64, allowRateLimited bool) (bool, error) {
+	state, err := c.accountState(ctx, id)
+	return state == "healthy" || (allowRateLimited && state == "rate_limited"), err
+}
+func (c *recoveryClient) accountState(ctx context.Context, id int64) (string, error) {
 	var a struct {
 		ID     int64  `json:"sub2api_account_id"`
 		Status string `json:"status"`
@@ -411,13 +461,13 @@ func (c *recoveryClient) idleForPlan(ctx context.Context, id int64, allowRateLim
 	// Unknown mappings are not assumed idle: the recovery scanner may not have
 	// observed this account yet. Re-evaluate next hour instead of probing blindly.
 	if status == 404 {
-		return false, nil
+		return "not_observed", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if a.ID != id || a.Status == "" {
-		return false, errors.New("恢复状态身份不符")
+		return "", errors.New("恢复状态身份不符")
 	}
-	return a.Status == "healthy" || (allowRateLimited && a.Status == "rate_limited"), nil
+	return a.Status, nil
 }

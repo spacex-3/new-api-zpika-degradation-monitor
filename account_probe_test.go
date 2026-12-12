@@ -81,20 +81,23 @@ func TestProbeSSEAndAuthentication(t *testing.T) {
 }
 
 type probeFixture struct {
-	mu         sync.Mutex
-	server     *httptest.Server
-	accounts   map[int64]probeAccount
-	answers    map[int64][]string
-	calls      map[int64]int
-	recovering map[int64]bool
-	putCount   int
-	failedPUT  bool
-	quotaPlans map[int64]string
-	quotaCalls map[int64]int
+	mu               sync.Mutex
+	server           *httptest.Server
+	accounts         map[int64]probeAccount
+	answers          map[int64][]string
+	calls            map[int64]int
+	recovering       map[int64]bool
+	putCount         int
+	failedPUT        bool
+	quotaPlans       map[int64]string
+	quotaCalls       map[int64]int
+	recoveryStates   map[int64]string
+	credentialChecks map[int64]int
+	checkResult      string
 }
 
 func newProbeFixture(t *testing.T) *probeFixture {
-	f := &probeFixture{accounts: map[int64]probeAccount{}, answers: map[int64][]string{}, calls: map[int64]int{}, recovering: map[int64]bool{}, quotaPlans: map[int64]string{}, quotaCalls: map[int64]int{}}
+	f := &probeFixture{accounts: map[int64]probeAccount{}, answers: map[int64][]string{}, calls: map[int64]int{}, recovering: map[int64]bool{}, quotaPlans: map[int64]string{}, quotaCalls: map[int64]int{}, recoveryStates: map[int64]string{}, credentialChecks: map[int64]int{}, checkResult: "healthy"}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -117,7 +120,24 @@ func newProbeFixture(t *testing.T) *probeFixture {
 		if strings.HasPrefix(r.URL.Path, "/api/v1/accounts/") {
 			var id int64
 			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/accounts/%d", &id)
-			state := "healthy"
+			if strings.HasSuffix(r.URL.Path, "/credential-check") {
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "Bearer recovery-session", r.Header.Get("Authorization"))
+				var input struct {
+					Evidence string  `json:"evidence_id"`
+					Groups   []int64 `json:"expected_group_ids"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&input))
+				assert.True(t, strings.HasPrefix(input.Evidence, "round_"))
+				assert.ElementsMatch(t, f.accounts[id].GroupIDs, input.Groups)
+				f.credentialChecks[id]++
+				_ = json.NewEncoder(w).Encode(ProbeCredentialCheck{AccountID: id, Status: f.checkResult})
+				return
+			}
+			state := f.recoveryStates[id]
+			if state == "" {
+				state = "healthy"
+			}
 			if f.recovering[id] {
 				state = "recovering"
 			}
@@ -909,4 +929,83 @@ func TestRecoveryOriginEndpointIsAuthenticatedAndReadOnly(t *testing.T) {
 	assert.NotContains(t, response.Body.String(), "secret-person")
 	assert.NotContains(t, response.Body.String(), "synthetic")
 	assert.Equal(t, []int64{18}, f.accounts[41].GroupIDs)
+}
+
+func TestProbeCredentialReview(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, upstreamStatus, plan, checkStatus string
+		answers                                        []string
+		checks, probes, moves                          int
+	}{
+		{name: "three errors one check", answers: []string{"stream_error"}, checks: 1, probes: 3},
+		{name: "auth hands off", answers: []string{"auth_error"}, checkStatus: "queued", checks: 1, probes: 1},
+		{name: "wrong then auth no move", answers: []string{"29", "auth_error"}, checks: 1, probes: 2},
+		{name: "wrong generic error still degraded", answers: []string{"29", "stream_error"}, probes: 3, moves: 1},
+		{name: "eventual pass needs no check", answers: []string{"stream_error", "21"}, probes: 2},
+		{name: "mixed errors need review", answers: []string{"29", "21", "stream_error"}, checks: 1, probes: 3},
+		{name: "preexisting auth", state: "auth_failed", checks: 1},
+		{name: "preexisting error", upstreamStatus: "error", checks: 1},
+		{name: "recovery underway", state: "recovering"},
+		{name: "disabled", state: "account_disabled"},
+		{name: "unmapped", state: "not_observed"},
+		{name: "filtered plan", state: "auth_failed", plan: "free"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, f, c, recovery, cfg := probeHarness(t)
+			plan := tc.plan
+			if plan == "" {
+				plan = "business"
+			}
+			a := f.add(10, plan, 15)
+			if tc.upstreamStatus != "" {
+				a.Status = tc.upstreamStatus
+				f.accounts[10] = a
+			}
+			f.recoveryStates[10] = tc.state
+			f.answers[10] = tc.answers
+			if tc.checkStatus != "" {
+				f.checkResult = tc.checkStatus
+			}
+			record, err := p.inspect(context.Background(), c, recovery, cfg, "round_cafe", a)
+			require.NoError(t, err)
+			assert.Equal(t, tc.checks, f.credentialChecks[10])
+			assert.Equal(t, tc.probes, f.calls[10])
+			assert.Equal(t, tc.moves, f.putCount)
+			if tc.checks > 0 {
+				require.NotNil(t, record.CredentialCheck)
+				assert.Equal(t, f.checkResult, record.CredentialCheck.Status)
+				assert.Contains(t, record.ActionMessage, "凭证")
+				assert.True(t, probeNeedsAlert(record))
+				var saved ProbeRecord
+				require.NoError(t, p.store.read("rounds/round_cafe/10", &saved))
+				assert.Equal(t, record.CredentialCheck, saved.CredentialCheck)
+			} else {
+				assert.Nil(t, record.CredentialCheck)
+			}
+		})
+	}
+}
+
+func TestCredentialReviewClientRejectsInvalidResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"wrong account", `{"account_id":11,"status":"queued"}`, 200},
+		{"missing account", `{"status":"queued"}`, 200},
+		{"unknown status", `{"account_id":10,"status":"arbitrary secret"}`, 200},
+		{"admin 401", `{"secret":"must not leak"}`, 401},
+		{"bad json", `{`, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer s.Close()
+			c := &recoveryClient{base: s.URL, token: "test", http: s.Client()}
+			result := c.checkCredentials(context.Background(), 10, "round_ca", []int64{15})
+			assert.Equal(t, ProbeCredentialCheck{AccountID: 10, Status: "check_failed"}, result)
+		})
+	}
 }
