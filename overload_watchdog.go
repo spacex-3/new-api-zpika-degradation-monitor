@@ -9,14 +9,13 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // Optional, backwards-compatible encrypted configuration. Polling is independent
-// of daytime candy schedules. No provider requests are made by the watchdog.
+// of daytime candy schedules. Only threshold crossings may trigger a connection test.
 type WatchdogConfig struct {
 	Enabled          bool `json:"enabled"`
 	LowEnabled       bool `json:"low_enabled"`
@@ -115,21 +114,29 @@ func (p *AccountProber) scheduleWatchdog(ctx context.Context) {
 // Only decode required fields. Never retain request bodies, credentials, or raw
 // upstream messages in the watchdog state or public responses.
 type overloadLog struct {
-	ID        int64     `json:"id"`
-	AccountID int64     `json:"account_id"`
-	GroupID   int64     `json:"group_id"`
-	RequestID string    `json:"request_id"`
-	CreatedAt time.Time `json:"created_at"`
-	Message   string    `json:"message"`
+	ID            int64     `json:"id"`
+	AccountID     int64     `json:"account_id"`
+	GroupID       int64     `json:"group_id"`
+	RequestID     string    `json:"request_id"`
+	CreatedAt     time.Time `json:"created_at"`
+	Message       string    `json:"message"`
+	Model         string    `json:"model"`
+	UpstreamModel string    `json:"upstream_model"`
 }
 
 var overloadWord = regexp.MustCompile(`(?i)\b(?:overload(?:ed)?|server_is_overloaded)\b`)
 
-func (c *remediationClient) overloadLogs(ctx context.Context, groups []int64, start, end time.Time) ([]overloadLog, error) {
+func (c *remediationClient) overloadLogs(ctx context.Context, cache map[int64]overloadDetailCache, groups []int64, start, end time.Time) ([]overloadLog, error) {
 	logs := []overloadLog{}
 	// A bounded rolling window avoids an unbounded catch-up after restarts. The
 	// server applies group/time filters; repeated reads cannot inflate counts.
+	for id, entry := range cache {
+		if entry.created.Before(start) || entry.origin != c.config.SubURL {
+			delete(cache, id)
+		}
+	}
 	pagesRead := 0
+	detailsRead := 0
 	for _, group := range groups {
 		seen := map[int64]bool{}
 		expected := -1
@@ -138,7 +145,7 @@ func (c *remediationClient) overloadLogs(ctx context.Context, groups []int64, st
 			if pagesRead > 10 {
 				return nil, errors.New("过载日志超过本轮 10 页上限，未执行迁组；请缩短窗口或排查错误洪峰")
 			}
-			query := url.Values{"q": {"overload"}, "platform": {"openai"}, "group_id": {strconv.FormatInt(group, 10)}, "start_time": {start.Format(time.RFC3339Nano)}, "end_time": {end.Format(time.RFC3339Nano)}, "page": {strconv.Itoa(page)}, "page_size": {"500"}}
+			query := url.Values{"platform": {"openai"}, "group_id": {strconv.FormatInt(group, 10)}, "start_time": {start.Format(time.RFC3339Nano)}, "end_time": {end.Format(time.RFC3339Nano)}, "page": {strconv.Itoa(page)}, "page_size": {"500"}}
 			var response struct {
 				Items []overloadLog `json:"items"`
 				Total *int          `json:"total"`
@@ -155,9 +162,26 @@ func (c *remediationClient) overloadLogs(ctx context.Context, groups []int64, st
 					return nil, errors.New("过载日志分页重复，本轮不迁组")
 				}
 				seen[row.ID] = true
-				if row.AccountID > 0 && row.GroupID == group && !row.CreatedAt.Before(start) && !row.CreatedAt.After(end) && overloadWord.MatchString(row.Message) {
-					row.Message = "" // Keep identity/time evidence only.
-					logs = append(logs, row)
+				if row.GroupID != group || row.CreatedAt.Before(start) || row.CreatedAt.After(end) {
+					continue
+				}
+				entry, ok := cache[row.ID]
+				if !ok || !entry.created.Equal(row.CreatedAt) || entry.group != group || entry.request != row.RequestID {
+					detailsRead++
+					if detailsRead > 200 {
+						return nil, errors.New("新增错误详情超过 200 条，已缓存进度，下轮继续")
+					}
+					hits, err := c.overloadAttempts(ctx, row)
+					if err != nil {
+						return nil, err
+					}
+					entry = overloadDetailCache{c.config.SubURL, row.CreatedAt, group, row.RequestID, hits}
+					cache[row.ID] = entry
+				}
+				for _, hit := range entry.hits {
+					if !hit.CreatedAt.Before(start) && !hit.CreatedAt.After(end) {
+						logs = append(logs, hit)
+					}
 				}
 			}
 			if len(seen) == expected {
@@ -264,7 +288,10 @@ func (p *AccountProber) runWatchdog(ctx context.Context, cfg ProbeConfig, state 
 	}
 	if w.Enabled {
 		logCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		logs, err := c.overloadLogs(logCtx, cfg.SourceGroups, now.Add(-time.Duration(w.WindowMinutes)*time.Minute), now)
+		if p.overloadCache == nil {
+			p.overloadCache = make(map[int64]overloadDetailCache)
+		}
+		logs, err := c.overloadLogs(logCtx, p.overloadCache, cfg.SourceGroups, now.Add(-time.Duration(w.WindowMinutes)*time.Minute), now)
 		cancel()
 		if err != nil {
 			runErr = err
@@ -273,62 +300,9 @@ func (p *AccountProber) runWatchdog(ctx context.Context, cfg ProbeConfig, state 
 			if recoveryErr != nil {
 				runErr = recoveryErr
 			} else {
-				// Serialize with candy / pelican movements. Re-read provenance under the
-				// same lock to prevent an old log from immediately re-isolating a restore.
-				p.runner.remediationMu.Lock()
-				restored := map[int64]time.Time{}
-				for _, row := range logs {
-					if _, ok := restored[row.AccountID]; ok {
-						continue
-					}
-					var m ProbeMovement
-					e := p.store.read(fmt.Sprintf("movements/%d", row.AccountID), &m)
-					if e != nil && !errors.Is(e, os.ErrNotExist) {
-						runErr = errors.New("原分组记录读取失败，停止迁组")
-						break
-					}
-					restored[row.AccountID] = time.Time{}
-					if e == nil && m.State == "restored" {
-						restored[row.AccountID] = m.UpdatedAt
-					}
-				}
-				if runErr == nil {
-					counts := overloadCounts(logs, restored)
-					ids := []int64{}
-					for id, count := range counts {
-						if count > w.Exceeds {
-							ids = append(ids, id)
-						}
-					}
-					slices.Sort(ids)
-					for _, id := range ids {
-						if ctx.Err() != nil {
-							runErr = errors.New("本轮监控超时，剩余账号待下轮处理")
-							break
-						}
-						a, err := c.probeAccount(ctx, id)
-						if err != nil {
-							runErr = err
-							break
-						}
-						if slices.Contains(a.GroupIDs, cfg.DegradedGroup) || probeScope(a, cfg) != "" {
-							continue
-						}
-						evidence := fmt.Sprintf("overload_%d_%d", now.UnixNano(), id)
-						reason := fmt.Sprintf("最近 %d 分钟累计 %d 次 overload（超过 %d 次），过载隔离", w.WindowMinutes, counts[id], w.Exceeds)
-						action, msg := p.moveWithReason(ctx, c, recovery, cfg, evidence, a, false, reason)
-						if action == "moved" || action == "uncertain" {
-							label := "已移至降智"
-							if action == "uncertain" {
-								label = "移组结果待核对"
-							}
-							lines = append(lines, fmt.Sprintf("【%s】%s #%d：%d 次 overload，%s", probeGroupNames(a.GroupIDs, groups), safeAccountName(a.Name), id, counts[id], label))
-						} else if action == "skipped" {
-							runErr = fmt.Errorf("账号 #%d 暂未迁组：%s", id, msg)
-						}
-					}
-				}
-				p.runner.remediationMu.Unlock()
+				var alerts []string
+				alerts, runErr = p.confirmOverloads(ctx, c, recovery, cfg, groups, logs)
+				lines = append(lines, alerts...)
 			}
 		}
 	}

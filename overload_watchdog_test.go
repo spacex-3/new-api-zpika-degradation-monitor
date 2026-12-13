@@ -97,8 +97,19 @@ func TestOverloadPollingScopeDedupAndLimits(t *testing.T) {
 			calls := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
+				if strings.HasPrefix(r.URL.Path, "/api/v1/admin/ops/upstream-errors/") {
+					calls--
+					var id int64
+					fmt.Sscanf(r.URL.Path, "/api/v1/admin/ops/upstream-errors/%d", &id)
+					req := "same"
+					if id > 2 {
+						req = ""
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": overloadLog{ID: id, GroupID: 19, RequestID: req, CreatedAt: now.Add(-time.Minute)}})
+					return
+				}
 				assert.Equal(t, "/api/v1/admin/ops/upstream-errors", r.URL.Path)
-				assert.Equal(t, "overload", r.URL.Query().Get("q"))
+				assert.Empty(t, r.URL.Query().Get("q"))
 				assert.Equal(t, "19", r.URL.Query().Get("group_id"))
 				assert.Equal(t, "500", r.URL.Query().Get("page_size"))
 				assert.Equal(t, now.Format(time.RFC3339Nano), r.URL.Query().Get("end_time"))
@@ -129,7 +140,7 @@ func TestOverloadPollingScopeDedupAndLimits(t *testing.T) {
 			}))
 			defer server.Close()
 			c := &remediationClient{config: RemediationConfig{SubURL: server.URL}, http: server.Client()}
-			rows, err := c.overloadLogs(context.Background(), []int64{19}, now.Add(-30*time.Minute), now)
+			rows, err := c.overloadLogs(context.Background(), map[int64]overloadDetailCache{}, []int64{19}, now.Add(-30*time.Minute), now)
 			if mode != "normal" {
 				require.Error(t, err)
 				assert.Nil(t, rows)
@@ -193,6 +204,20 @@ func TestWatchdogMigrationNotificationAndRestart(t *testing.T) {
 						}
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": rows, "total": len(rows)}})
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, "/api/v1/admin/ops/upstream-errors/") {
+					for _, row := range logs {
+						if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/%d", row.ID)) {
+							_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": row})
+							return
+						}
+					}
+				}
+				if strings.HasSuffix(r.URL.Path, "/test") {
+					assert.Equal(t, "/api/v1/admin/accounts/1/test", r.URL.Path)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":\"API returned 503: server_is_overloaded\"}\n\n")
 					return
 				}
 				f.server.Config.Handler.ServeHTTP(w, r)
@@ -276,4 +301,87 @@ func TestWatchdogIntervalIgnoresSubsecondTickJitter(t *testing.T) {
 	assert.True(t, w.due(last, time.Date(2026, 12, 12, 15, 57, 38, 221222404, time.UTC)))
 	assert.True(t, w.due(time.Time{}, last))
 	assert.False(t, w.due(last.Add(time.Minute), last))
+}
+
+func TestOverloadRetryDetails(t *testing.T) {
+	now := time.Now().UTC()
+	row := overloadLog{ID: 1, AccountID: 3, RequestID: "r", GroupID: 19, Model: "gpt-6.1-sol", CreatedAt: now, Message: "429"}
+	attempts := `[{"account_id":1,"message":"overloaded"},{"account_id":1,"detail":"server_is_overloaded"},{"account_id":2,"detail":"overload"},{"account_id":3,"message":"usage limit","upstream_status_code":429}]`
+	details := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data any = map[string]any{"items": []overloadLog{row}, "total": 1}
+		if strings.HasSuffix(r.URL.Path, "/1") {
+			details++
+			data = struct {
+				overloadLog
+				Attempts string `json:"upstream_errors"`
+			}{row, attempts}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+	}))
+	defer server.Close()
+	c := &remediationClient{config: RemediationConfig{SubURL: server.URL}, http: server.Client()}
+	cache := map[int64]overloadDetailCache{}
+	for range 2 {
+		logs, err := c.overloadLogs(context.Background(), cache, []int64{19}, now.Add(-time.Minute), now)
+		require.NoError(t, err)
+		assert.Equal(t, map[int64]int{1: 1, 2: 1}, overloadCounts(logs, nil))
+	}
+	assert.Equal(t, 1, details)
+}
+
+func TestOverloadReviewOnce(t *testing.T) {
+	for _, tc := range []struct {
+		msg, result string
+		http        int
+	}{
+		{"", "ok", 200}, {"API returned 401: token_revoked", "auth", 200}, {"API returned 429: usage limit", "limited", 200}, {"API returned 503: unknown", "error", 200}, {"overloaded", "admin_error", 401},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			p, f, c, recovery, cfg := probeHarness(t)
+			f.add(1, "business", 19)
+			f.checkResult = "queued"
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/test") {
+					f.server.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				calls++
+				var body map[string]string
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				assert.Equal(t, "gpt-6.2-sol", body["model_id"])
+				assert.Equal(t, "hi", body["prompt"])
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(tc.http)
+				if tc.msg == "" {
+					fmt.Fprint(w, "data: {\"type\":\"test_complete\",\"success\":true}\n\n")
+					return
+				}
+				fmt.Fprintf(w, "data: {\"type\":\"error\",\"error\":%q}\n\n", tc.msg)
+			}))
+			defer server.Close()
+			c.config.SubURL = server.URL
+			row := overloadLog{ID: 1, AccountID: 1, GroupID: 19, CreatedAt: time.Now().UTC(), Model: "gpt-6.1-sol"}
+			_, err := p.reviewOverload(context.Background(), c, recovery, cfg, nil, row, 1)
+			if tc.http != 200 {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			var review overloadReview
+			require.NoError(t, p.store.read("overload-reviews/1", &review))
+			assert.Equal(t, tc.result, review.Result)
+			restarted, err := newAccountProber(p.runner)
+			require.NoError(t, err)
+			row.CreatedAt = time.Now().UTC()
+			_, err = restarted.reviewOverload(context.Background(), c, recovery, cfg, nil, row, 1)
+			require.NoError(t, err)
+			assert.Equal(t, 1, calls)
+			assert.Equal(t, tc.result == "auth", f.credentialChecks[1] == 1)
+			assert.Zero(t, f.putCount)
+		})
+	}
+	assert.Equal(t, "gpt-6.1-sol", alternateModel("gpt-6.2-sol"))
+	assert.Equal(t, "gpt-6.1-sol", alternateModel("another"))
 }

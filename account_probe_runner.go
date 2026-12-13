@@ -16,13 +16,14 @@ import (
 )
 
 type AccountProber struct {
-	runner     *Runner
-	store      *ProbeStore
-	mu         sync.Mutex
-	watchdogMu sync.Mutex
-	cancel     context.CancelFunc
-	active     string
-	delay      time.Duration
+	runner        *Runner
+	store         *ProbeStore
+	mu            sync.Mutex
+	watchdogMu    sync.Mutex
+	overloadCache map[int64]overloadDetailCache
+	cancel        context.CancelFunc
+	active        string
+	delay         time.Duration
 }
 
 func newAccountProber(r *Runner) (*AccountProber, error) {
