@@ -219,8 +219,10 @@ func (p *AccountProber) runWatchdog(ctx context.Context, cfg ProbeConfig, state 
 	now := time.Now().UTC()
 	lines := []string{}
 	var runErr error
+	var policyErr error
 	var credentials RemediationConfig
 	defer func() {
+		runErr = errors.Join(runErr, policyErr)
 		state.LastError = ""
 		if runErr != nil {
 			state.LastError = runErr.Error()
@@ -282,6 +284,9 @@ func (p *AccountProber) runWatchdog(ctx context.Context, cfg ProbeConfig, state 
 		return
 	}
 	if w.Enabled {
+		policyCtx, stop := context.WithTimeout(ctx, 20*time.Second)
+		policyErr = p.pollCyberPolicy(policyCtx, c, groups, w, now)
+		stop()
 		if runErr = validateProbeGroups(cfg, groups); runErr != nil {
 			return
 		}

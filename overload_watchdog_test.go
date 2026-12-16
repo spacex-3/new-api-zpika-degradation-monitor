@@ -206,6 +206,10 @@ func TestWatchdogMigrationNotificationAndRestart(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": rows, "total": len(rows)}})
 					return
 				}
+				if r.URL.Path == "/api/v1/admin/ops/request-errors" {
+					fmt.Fprint(w, `{"code":0,"data":{"items":[],"total":0}}`)
+					return
+				}
 				if strings.HasPrefix(r.URL.Path, "/api/v1/admin/ops/upstream-errors/") {
 					for _, row := range logs {
 						if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/%d", row.ID)) {
@@ -257,6 +261,101 @@ func TestWatchdogMigrationNotificationAndRestart(t *testing.T) {
 			assert.Equal(t, 1, f.putCount)
 			assert.Len(t, notifications, 1) // same low-account / blocked-recovery condition doesn't spam
 		})
+	}
+}
+
+func TestPolicyWatchdogMatchesStreamingBlocksAndRetriesBark(t *testing.T) {
+	p, _, _, _, cfg := probeHarness(t)
+	now := time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)
+	at := now.Add(-time.Minute)
+	var sends, lookups int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v1/admin/ops/request-errors":
+			assert.Equal(t, "all", q.Get("view"))
+			assert.Equal(t, "cyber", q.Get("category"))
+			assert.Equal(t, "openai", q.Get("platform"))
+			fmt.Fprintf(w, `{"code":0,"data":{"total":3,"items":[
+				{"id":1,"group_id":15,"type":"cyber_policy","phase":"request","stream":true,"status_code":200,"model":"m","message":"private","created_at":%q},
+				{"id":2,"group_id":19,"type":"cyber_policy","phase":"request","request_id":"trusted","stream":true,"model":"m","created_at":%q},
+				{"id":3,"group_id":15,"type":"quota","message":"cyber_policy","phase":"request","created_at":%q}]}}`, at.Format(time.RFC3339), at.Format(time.RFC3339), at.Format(time.RFC3339))
+		case "/api/log/":
+			lookups++
+			assert.Equal(t, "Bearer test-credential", r.Header.Get("Authorization"))
+			assert.Equal(t, strconv.FormatInt(at.Unix()-2, 10), q.Get("start_timestamp"))
+			channel, _ := strconv.ParseInt(q.Get("channel"), 10, 64)
+			assert.Contains(t, []int64{23, 143}, channel)
+			row := policyCandidate{ID: 101, UserID: 71, Username: "alice", Type: 2, Channel: channel, CreatedAt: at.Unix() + 1, Model: "m", Stream: true}
+			other := row
+			other.ID, other.UserID, other.Username = 102, 72, "bob"
+			if channel == 23 {
+				other.Stream = false
+			} else {
+				other.UpstreamID = "trusted"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"total": 2, "items": []policyCandidate{row, other}}})
+		case "/device":
+			sends++
+			var msg map[string]string
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&msg))
+			assert.Equal(t, "cyber_policy 拦截 · 2 次", msg["title"])
+			assert.Equal(t, "降智检测", msg["group"])
+			assert.Contains(t, msg["body"], "18:29:00")
+			assert.Contains(t, msg["body"], "客户 #71 alice（时间匹配")
+			assert.Contains(t, msg["body"], "客户 #72 bob（请求 ID 匹配")
+			assert.NotContains(t, msg["body"], "private")
+			if sends == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"code":200}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	p.runner.client = server.Client()
+	require.NoError(t, p.runner.store.SetBarkURL(server.URL+"/device"))
+	c := p.runner.remediationClient(RemediationConfig{SubURL: server.URL, NewURL: server.URL, NewUserID: 1, NewToken: "test-credential"})
+	groups := []subGroup{{ID: 15, Name: "team"}, {ID: 19, Name: "0 刀 team"}}
+	poll := func(prober *AccountProber) error {
+		return prober.pollCyberPolicy(context.Background(), c, groups, cfg.watchdog(), now)
+	}
+	require.ErrorContains(t, poll(p), "通知发送失败")
+	require.NoError(t, poll(p))
+	restarted, err := newAccountProber(p.runner)
+	require.NoError(t, err)
+	require.NoError(t, poll(restarted))
+	assert.Equal(t, 2, sends)
+	assert.Equal(t, 4, lookups)
+}
+
+func TestPolicyCustomerRejectsAmbiguousOrIncompleteData(t *testing.T) {
+	at := time.Now().UTC()
+	e := policyEvent{CreatedAt: at, Model: "m", RequestID: "r"}
+	row := policyCandidate{ID: 1, UserID: 7, Username: "alice", Type: 5, Channel: 23, Model: "m", CreatedAt: at.Unix()}
+	other := row
+	other.ID, other.UserID = 2, 8
+	conflict := row
+	conflict.UpstreamID = "wrong"
+	for _, tc := range []struct {
+		rows  []policyCandidate
+		total int
+		want  string
+	}{
+		{[]policyCandidate{row, other}, 2, "多条候选"},
+		{[]policyCandidate{row}, 2, "日志不完整"},
+		{[]policyCandidate{conflict}, 1, "客户未匹配"},
+	} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"total": tc.total, "items": tc.rows}})
+		}))
+		c := &remediationClient{config: RemediationConfig{NewURL: server.URL, NewUserID: 1, NewToken: "test"}, http: server.Client()}
+		got := c.policyCustomer(context.Background(), e, 23)
+		server.Close()
+		assert.Contains(t, got, tc.want)
+		assert.NotContains(t, got, "alice")
 	}
 }
 
