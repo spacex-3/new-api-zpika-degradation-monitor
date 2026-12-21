@@ -688,7 +688,7 @@ func TestProbeProgressAndFailedNotificationPersist(t *testing.T) {
 	require.NoError(t, p.runner.store.SetBarkURL(bark.URL+"/synthetic-device"))
 	got, err := p.inspect(context.Background(), c, recovery, cfg, "round_aa", a)
 	require.NoError(t, err)
-	require.Error(t, p.sendProbeAlerts("round_aa", []ProbeRecord{got}, nil))
+	require.Error(t, p.sendProbeAlerts("round_aa", []ProbeRecord{got}, nil, &recoveryBatch{}))
 	var saved ProbeRecord
 	require.NoError(t, p.store.read("rounds/round_aa/1", &saved))
 	assert.Equal(t, "failed", saved.Notification)
@@ -1008,4 +1008,181 @@ func TestCredentialReviewClientRejectsInvalidResults(t *testing.T) {
 			assert.Equal(t, ProbeCredentialCheck{AccountID: 10, Status: "check_failed"}, result)
 		})
 	}
+}
+
+func TestCandyRecoveryAlerts(t *testing.T) {
+	for _, mode := range []string{"all done", "mixed then done", "timeout", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			p, _, _, _, cfg := probeHarness(t)
+			now := time.Now().UTC().Truncate(time.Second)
+			round := ProbeRound{ID: "round_ab", StartedAt: now.Add(-8 * time.Minute), ChecksFinishedAt: now}
+			var records []ProbeRecord
+			for _, id := range []int64{1, 2, 3} {
+				status := map[int64]string{1: "queued", 2: "already_queued", 3: "non_auth_error"}[id]
+				records = append(records, ProbeRecord{AccountID: id, Name: "same+alias@example.invalid", Groups: []int64{15}, Outcome: "unknown", credentialStarted: now.Add(-time.Minute), FinishedAt: now.Add(-59 * time.Second), CredentialCheck: &ProbeCredentialCheck{AccountID: id, Status: status}})
+			}
+			b := newRecoveryBatch(round, records)
+			require.Equal(t, now.Add(15*time.Minute), b.Deadline)
+			require.Len(t, b.Items, 2)
+			var messages []map[string]string
+			reads := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/auth/login":
+					fmt.Fprint(w, `{"access_token":"session"}`)
+				case "/api/v1/tasks":
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, "Bearer session", r.Header.Get("Authorization"))
+					reads++
+					if mode == "unavailable" {
+						w.WriteHeader(503)
+						return
+					}
+					status := "running"
+					if mode == "all done" || (mode == "mixed then done" && reads > 1) {
+						status = "succeeded"
+					}
+					first := recoveryTask{ID: "a", AccountID: 1, Trigger: "degradation-credential-check", Status: "succeeded", Created: now.Add(-time.Minute)}
+					second := first
+					second.ID, second.AccountID, second.Status = "b", 2, status
+					tasks := []recoveryTask{first, second}
+					if reads > 1 {
+						// A second task cannot supersede the one we pinned.
+						wrong := second
+						wrong.ID, wrong.Status, wrong.Stage = "other", "failed", "account_disabled"
+						tasks = append(tasks, wrong)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": tasks})
+				case "/device":
+					messages = append(messages, readBarkMessage(t, r))
+					fmt.Fprint(w, `{"code":200}`)
+				default:
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			p.runner.client = server.Client()
+			cfg.RecoveryURL = server.URL
+			require.NoError(t, p.store.setConfig(cfg))
+			require.NoError(t, p.runner.store.SetBarkURL(server.URL+"/device"))
+			client, err := newRecoveryClient(t.Context(), cfg, p.runner.client)
+			require.NoError(t, err)
+			b.refresh(t.Context(), client)
+			require.NoError(t, p.sendProbeAlerts(round.ID, records, []subGroup{{ID: 15, Name: "team"}}, &b))
+			require.Len(t, messages, 1)
+			first := messages[0]["body"]
+			assert.Contains(t, first, "#3：请求失败，复核为非认证错误")
+			assert.Contains(t, first, "401 恢复 2 个")
+			if mode == "all done" {
+				assert.False(t, b.pending())
+				assert.NotContains(t, first, "15 分钟")
+				assert.Contains(t, first, "恢复成功 2")
+				return
+			}
+			require.True(t, b.pending())
+			assert.Contains(t, first, "15 分钟内反馈")
+			if mode != "unavailable" {
+				assert.Contains(t, first, "【team】same+alias@example.invalid #1：✅ 恢复成功")
+				assert.Contains(t, first, "#2：⏳ 恢复中")
+			}
+			// Simulate a restart before the next poll, without wall-clock sleeps.
+			b.Deadline = time.Now().Add(-time.Second)
+			if mode == "mixed then done" {
+				b.Deadline = time.Now().Add(12 * time.Minute)
+			}
+			path := followupDir + round.ID
+			require.NoError(t, p.store.write(path, b))
+			require.NoError(t, p.store.write("rounds/"+round.ID+"/summary", round))
+			restarted, err := newAccountProber(p.runner)
+			require.NoError(t, err)
+			var saved recoveryBatch
+			require.NoError(t, restarted.store.read(path, &saved))
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			restarted.followRecovery(ctx, saved, nil)
+			require.Len(t, messages, 2)
+			assert.Equal(t, 2, reads)
+			assert.ErrorIs(t, restarted.store.read(path, &saved), os.ErrNotExist)
+			final := messages[1]
+			assert.NotContains(t, final["body"], "#3")
+			assert.NotContains(t, final["body"], "账号已停用")
+			switch mode {
+			case "mixed then done":
+				assert.Contains(t, final["title"], "全部恢复成功")
+				assert.Contains(t, final["body"], "#2：✅ 恢复成功")
+			case "timeout":
+				assert.Contains(t, final["title"], "15 分钟")
+				assert.Contains(t, final["body"], "#2：⏳ 恢复中")
+			case "unavailable":
+				assert.Contains(t, final["body"], "结果待确认 2")
+				assert.NotContains(t, final["body"], "恢复成功")
+			}
+		})
+	}
+}
+
+func TestRecoveryTaskIdentityAndTerminalStates(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	task := recoveryTask{ID: "one", AccountID: 7, Trigger: "degradation-credential-check", Status: "succeeded", Created: at}
+	other := task
+	other.ID = "two"
+	item := recoveryItem{AccountID: 7, From: at, Until: at.Add(time.Second), Result: recoveryUnknown}
+	item.match([]recoveryTask{task, other})
+	assert.Empty(t, item.TaskID)
+	other.Created = at.Add(-time.Minute)
+	item.match([]recoveryTask{other})
+	assert.Empty(t, item.TaskID)
+	other.Created, other.Trigger = at, "manual"
+	item.match([]recoveryTask{other})
+	assert.Empty(t, item.TaskID)
+	for _, tc := range []struct{ status, stage, want string }{
+		{"failed", "account_disabled", "账号已停用"},
+		{"failed", "other", "恢复失败"},
+		{"manual_required", "reauthorization", "需人工处理"},
+		{"skipped", "automation_blocked", "需人工处理"},
+		{"succeeded", "account_replaced", "账号已替换"},
+		{"queued", "queued", "恢复中"},
+	} {
+		task.Status, task.Stage = tc.status, tc.stage
+		it := item
+		it.match([]recoveryTask{task})
+		assert.Contains(t, it.Result, tc.want)
+	}
+}
+
+func TestCandyRoundReadsFinishedRecoveryBeforeBark(t *testing.T) {
+	p, f, _, _, cfg := probeHarness(t)
+	f.add(1, "business", 15)
+	f.answers[1] = []string{"auth_error"}
+	f.checkResult = "queued"
+	var created time.Time
+	var messages []map[string]string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/accounts/1/credential-check":
+			created = time.Now().UTC().Truncate(time.Second)
+		case "/api/v1/tasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []recoveryTask{{ID: "task", AccountID: 1, Trigger: "degradation-credential-check", Created: created, Status: "succeeded"}}})
+			return
+		case "/device":
+			messages = append(messages, readBarkMessage(t, r))
+			fmt.Fprint(w, `{"code":200}`)
+			return
+		}
+		f.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	p.runner.client = server.Client()
+	cfg.RecoveryURL = server.URL
+	require.NoError(t, p.runner.store.SetRemediationConfig(RemediationConfig{SubURL: server.URL, SubEmail: "admin@example.invalid", SubPassword: "synthetic"}))
+	require.NoError(t, p.runner.store.SetBarkURL(server.URL+"/device"))
+	p.run(t.Context(), cfg, ProbeRound{ID: "round_fe", State: "running", StartedAt: time.Now(), Counts: map[string]int{}}, 0)
+	require.Len(t, messages, 2)
+	assert.Contains(t, messages[0]["body"], "#1：✅ 恢复成功")
+	assert.NotContains(t, messages[0]["body"], "已交恢复")
+	assert.Contains(t, messages[1]["title"], "糖果账号检测汇总")
+	assert.Equal(t, 1, f.credentialChecks[1])
+	assert.Equal(t, 1, f.calls[1])
+	assert.Zero(t, f.putCount)
+	assert.NoFileExists(t, filepath.Join(p.store.dir, followupDir, "round_fe.enc"))
 }

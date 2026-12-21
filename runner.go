@@ -129,6 +129,9 @@ func (r *Runner) runNow(targetID string, scheduled bool) bool {
 }
 
 func (r *Runner) StartScheduler(ctx context.Context) {
+	if r.probes != nil {
+		r.probes.resumeRecoveryAlerts(ctx)
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	go func() {
 		defer ticker.Stop()

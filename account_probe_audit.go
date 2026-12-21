@@ -168,7 +168,7 @@ func (a *App) exportProbeChanges(w http.ResponseWriter, r *http.Request) {
 func probeNeedsAlert(record ProbeRecord) bool {
 	return record.Outcome == "overload" || record.Outcome == "unknown" || record.CredentialCheck != nil || slices.Contains([]string{"moved", "restored", "moved_free", "uncertain"}, record.Action)
 }
-func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, groups []subGroup) error {
+func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, groups []subGroup, batch *recoveryBatch) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -181,6 +181,16 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, g
 		}
 	}
 	lines := []string{time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01-02 15:04")}
+	tracked := make(map[int64]*recoveryItem)
+	if len(batch.Items) > 0 {
+		lines[0] = batch.summary()
+		if batch.pending() {
+			lines = append(lines, "待确认账号已交 401 恢复，检测结束后 15 分钟内反馈")
+		}
+		for i := range batch.Items {
+			tracked[batch.Items[i].AccountID] = &batch.Items[i]
+		}
+	}
 	cfg, err := p.runner.store.RemediationConfig()
 	if err != nil {
 		return err
@@ -213,7 +223,12 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, g
 		name = sanitizeFailureDetail(name, cfg.SubURL, cfg.SubPassword, cfg.SubAdminKey, cfg.NewToken, policy.RecoveryPassword)
 		groupLabel := p.alertGroups(roundID, rec, groups)
 		groupLabel = sanitizeFailureDetail(groupLabel, cfg.SubURL, cfg.SubPassword, cfg.SubAdminKey, cfg.NewToken, policy.RecoveryPassword)
-		lines = append(lines, fmt.Sprintf("【%s】%s #%d：%s", groupLabel, name, rec.AccountID, label))
+		identity := fmt.Sprintf("【%s】%s #%d", groupLabel, name, rec.AccountID)
+		if it := tracked[rec.AccountID]; it != nil {
+			it.Label = identity
+			label = it.Result
+		}
+		lines = append(lines, identity+"："+label)
 	}
 	notifyErr := p.runner.notify(fmt.Sprintf("糖果检测 · %d 个账号", len(records)), strings.Join(lines, "\n"))
 	state := "sent"

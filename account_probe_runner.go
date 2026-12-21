@@ -139,15 +139,24 @@ func validateProbeGroups(config ProbeConfig, groups []subGroup) error {
 func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round ProbeRound, accountID int64) {
 	var runErr error
 	var client *remediationClient
+	var recovery *recoveryClient
 	var groups []subGroup
 	moved := false
 	pendingAlerts := []ProbeRecord{}
 	alertFailed := false
 	defer func() {
 		round.ChecksFinishedAt = time.Now().UTC()
+		batch := newRecoveryBatch(round, pendingAlerts)
 		if len(pendingAlerts) > 0 {
-			if err := p.sendProbeAlerts(round.ID, pendingAlerts, groups); err != nil {
+			batch.refresh(ctx, recovery)
+			if err := p.sendProbeAlerts(round.ID, pendingAlerts, groups, &batch); err != nil {
 				alertFailed = true
+			}
+			if batch.pending() {
+				if err := p.store.write(followupDir+round.ID, batch); err != nil {
+					slog.Warn("recovery follow-up save failed")
+				}
+				go p.followRecovery(context.Background(), batch, recovery)
 			}
 		}
 		round.State = "completed"
@@ -178,6 +187,9 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 				return
 			}
 			msg := fmt.Sprintf("%s · %d/%d\n正常 %d · 降智 %d · 隔离异常 %d · 混合 %d · 失败 %d · 跳过 %d\n耗时 %s", round.FinishedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01-02 15:04"), round.Completed, round.Total, round.Counts["pass"], round.Counts["confirmed_incorrect"], round.Counts["overload"], round.Counts["mixed"], round.Counts["unknown"], round.Counts["skipped"], round.FinishedAt.Sub(round.StartedAt).Round(time.Second))
+			if len(batch.Items) > 0 {
+				msg += fmt.Sprintf("\n%s 批次有 %d 个 401，凭证恢复结果见同批通知", round.StartedAt.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("15:04"), len(batch.Items))
+			}
 			if round.Message != "" {
 				msg += "\n" + round.Message
 			}
@@ -208,7 +220,6 @@ func (p *AccountProber) run(ctx context.Context, config ProbeConfig, round Probe
 			slog.Warn("probe history cleanup failed")
 		}
 	}()
-	var recovery *recoveryClient
 	client, recovery, runErr = p.clients(ctx, config)
 	if runErr != nil {
 		return
@@ -355,6 +366,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 				err = errors.New("凭证复核记录保存失败")
 				return
 			}
+			record.credentialStarted = time.Now().UTC()
 			check := recovery.checkCredentials(ctx, snapshot.ID, roundID, record.Groups)
 			record.CredentialCheck = &check
 			record.ActionMessage = check.message()
@@ -529,6 +541,7 @@ func (p *AccountProber) inspect(ctx context.Context, c *remediationClient, recov
 				if err = save(); err != nil {
 					return
 				}
+				record.credentialStarted = time.Now().UTC()
 				check := recovery.checkCredentials(ctx, account.ID, roundID, record.Groups)
 				record.CredentialCheck = &check
 				if !slices.Contains([]string{"healthy", "non_auth_error"}, check.Status) {

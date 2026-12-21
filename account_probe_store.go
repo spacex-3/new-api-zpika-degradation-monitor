@@ -65,6 +65,8 @@ type ProbeRound struct {
 	Rechecks         []string       `json:"rechecks,omitempty"`
 }
 type ProbeRecord struct {
+	credentialStarted time.Time // Local start of this round's credential check.
+
 	CredentialCheck *ProbeCredentialCheck `json:"credential_check,omitempty"`
 	AccountID       int64                 `json:"account_id"`
 	Name            string                `json:"name"`
