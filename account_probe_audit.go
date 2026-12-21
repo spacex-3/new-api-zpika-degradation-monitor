@@ -226,7 +226,7 @@ func (p *AccountProber) sendProbeAlerts(roundID string, records []ProbeRecord, g
 		identity := fmt.Sprintf("【%s】%s #%d", groupLabel, name, rec.AccountID)
 		if it := tracked[rec.AccountID]; it != nil {
 			it.Label = identity
-			label = it.Result
+			label = it.displayResult()
 		}
 		lines = append(lines, identity+"："+label)
 	}

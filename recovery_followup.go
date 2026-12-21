@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type recoveryItem struct {
 	Label          string
 	From, Until    time.Time
 	TaskID, Result string
+	Replacement    string `json:",omitempty"`
 }
 
 type recoveryBatch struct {
@@ -42,6 +44,7 @@ const (
 	recoveryPending  = "⏳ 恢复中"
 	recoveryUnknown  = "❔ 结果待确认"
 	recoveryOK       = "✅ 恢复成功"
+	recoveryReplaced = "🔄 账号已替换"
 )
 
 func (it recoveryItem) pending() bool {
@@ -106,7 +109,7 @@ func (it *recoveryItem) match(tasks []recoveryTask) {
 	case "succeeded":
 		it.Result = recoveryOK
 		if match.Stage == "account_replaced" {
-			it.Result = "🔄 账号已替换"
+			it.Result = recoveryReplaced
 		}
 	case "manual_required":
 		it.Result = "⚠️ 需人工处理"
@@ -162,6 +165,9 @@ func (b *recoveryBatch) refresh(ctx context.Context, c *recoveryClient) {
 					continue
 				}
 				it.match(list.Items)
+				if it.Result == recoveryReplaced {
+					it.Replacement = c.replacementSummary(ctx, *it)
+				}
 			}
 		}
 		return
@@ -181,7 +187,7 @@ func (b recoveryBatch) report() (string, string) {
 		if label == "" {
 			label = fmt.Sprintf("#%d", it.AccountID)
 		}
-		lines = append(lines, label+"："+it.Result)
+		lines = append(lines, label+"："+it.displayResult())
 	}
 	if b.pending() {
 		lines = append(lines, "未确认的账号请查看 401 Recovery 后续通知或任务记录")
@@ -260,4 +266,61 @@ func (p *AccountProber) resumeRecoveryAlerts(ctx context.Context) {
 		}
 		go p.followRecovery(ctx, b, nil)
 	}
+}
+
+func (it recoveryItem) displayResult() string {
+	if it.Result != recoveryReplaced {
+		return it.Result
+	}
+	if it.Replacement == "" {
+		return it.Result + "，分组待核对"
+	}
+	return it.Result + it.Replacement
+}
+
+var replacementTaskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+// Only read structured post-replacement evidence from the pinned task.
+// Never forward free-form recovery logs, reasons, or credential material.
+func (c *recoveryClient) replacementSummary(ctx context.Context, it recoveryItem) string {
+	if !replacementTaskID.MatchString(it.TaskID) {
+		return ""
+	}
+	var task struct {
+		recoveryTask
+		Logs []struct {
+			Stage  string `json:"stage"`
+			Detail struct {
+				OldID   int64  `json:"old_id"`
+				NewID   int64  `json:"new_id"`
+				OldPlan string `json:"old_plan"`
+				NewPlan string `json:"new_plan"`
+				Target  string `json:"target"`
+				Routed  bool   `json:"routed"`
+			} `json:"detail"`
+		} `json:"logs"`
+	}
+	_, err := c.request(ctx, http.MethodGet, "/api/v1/tasks/"+it.TaskID, nil, &task)
+	if err != nil || task.ID != it.TaskID || task.AccountID != it.AccountID || task.Stage != "account_replaced" || task.Status != "succeeded" || task.Trigger != "degradation-credential-check" {
+		return ""
+	}
+	for _, row := range slices.Backward(task.Logs) {
+		if row.Stage != "replacement_groups" {
+			continue
+		}
+		d := row.Detail
+		if d.OldID != it.AccountID || d.NewID <= 0 || d.NewID == it.AccountID {
+			return ""
+		}
+		text := fmt.Sprintf(" → #%d", d.NewID)
+		plans := []string{"free", "plus", "team", "business", "unknown"}
+		if slices.Contains(plans, d.OldPlan) && slices.Contains(plans, d.NewPlan) {
+			text += fmt.Sprintf(" · %s → %s", d.OldPlan, d.NewPlan)
+		}
+		if !d.Routed || !slices.Contains([]string{"team", "0刀team", "free", "plus", "降智"}, d.Target) {
+			return text + " · 分组待核对"
+		}
+		return text + " · 已入【" + d.Target + "】"
+	}
+	return ""
 }

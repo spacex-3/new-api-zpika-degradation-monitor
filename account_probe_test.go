@@ -1186,3 +1186,48 @@ func TestCandyRoundReadsFinishedRecoveryBeforeBark(t *testing.T) {
 	assert.Zero(t, f.putCount)
 	assert.NoFileExists(t, filepath.Join(p.store.dir, followupDir, "round_fe.enc"))
 }
+
+func TestCandyReplacementBarkUsesPinnedTaskDetails(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name   string
+		old    int64
+		target string
+		routed bool
+		want   string
+	}{
+		{"moved", 7, "free", true, "→ #42 · team → free · 已入【free】"},
+		{"not verified", 7, "free", false, "→ #42 · team → free · 分组待核对"},
+		{"wrong account", 8, "team", true, "🔄 账号已替换，分组待核对"},
+		{"unsafe group", 7, "private", true, "分组待核对"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := recoveryTask{ID: "job-1", AccountID: 7, Trigger: "degradation-credential-check", Status: "succeeded", Stage: "account_replaced", Created: now}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "GET", r.Method)
+				switch r.URL.Path {
+				case "/api/v1/tasks":
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []recoveryTask{task}})
+				case "/api/v1/tasks/job-1":
+					_ = json.NewEncoder(w).Encode(struct {
+						recoveryTask
+						Logs []any `json:"logs"`
+					}{task, []any{
+						map[string]any{"stage": "replacement_groups", "message": "private", "detail": map[string]any{"old_id": tc.old, "new_id": 42, "old_plan": "team", "new_plan": "free", "target": tc.target, "routed": tc.routed}},
+					}})
+				default:
+					t.Error("unexpected path")
+				}
+			}))
+			defer server.Close()
+			c := &recoveryClient{base: server.URL, http: server.Client()}
+			b := recoveryBatch{Items: []recoveryItem{{AccountID: 7, From: now, Until: now, Result: recoveryUnknown}}}
+			b.refresh(t.Context(), c)
+			_, body := b.report()
+			assert.Contains(t, body, tc.want)
+			assert.NotContains(t, body, "private")
+			assert.Contains(t, b.summary(), "账号已替换 1")
+			assert.NotContains(t, b.summary(), "#42")
+		})
+	}
+}
