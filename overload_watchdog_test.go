@@ -286,13 +286,14 @@ func TestPolicyWatchdogMatchesStreamingBlocksAndRetriesBark(t *testing.T) {
 			assert.Equal(t, strconv.FormatInt(at.Unix()-2, 10), q.Get("start_timestamp"))
 			channel, _ := strconv.ParseInt(q.Get("channel"), 10, 64)
 			assert.Contains(t, []int64{23, 143}, channel)
-			row := policyCandidate{ID: 101, UserID: 71, Username: "alice", Type: 2, Channel: channel, CreatedAt: at.Unix() + 1, Model: "m", Stream: true}
+			row := policyCandidate{ID: 101, UserID: 71, Username: "alice+tag@example.invalid", Type: 2, Channel: channel, ChannelName: "demo_pro", CreatedAt: at.Unix() + 1, Model: "m", Stream: true}
 			other := row
 			other.ID, other.UserID, other.Username = 102, 72, "bob"
 			if channel == 23 {
 				other.Stream = false
 			} else {
 				other.UpstreamID = "trusted"
+				other.ChannelName = "demo_pro_0 刀"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"total": 2, "items": []policyCandidate{row, other}}})
 		case "/device":
@@ -302,9 +303,10 @@ func TestPolicyWatchdogMatchesStreamingBlocksAndRetriesBark(t *testing.T) {
 			assert.Equal(t, "cyber_policy 拦截 · 2 次", msg["title"])
 			assert.Equal(t, "降智检测", msg["group"])
 			assert.Contains(t, msg["body"], "18:29:00")
-			assert.Contains(t, msg["body"], "客户 #71 alice（时间匹配")
-			assert.Contains(t, msg["body"], "客户 #72 bob（请求 ID 匹配")
+			assert.Contains(t, msg["body"], "客户：alice+tag@example.invalid（#71）\n渠道：#23 demo_pro\n日志：#101 · 时间匹配")
+			assert.Contains(t, msg["body"], "客户：bob（#72）\n渠道：#143 demo_pro_0 刀\n日志：#102 · 请求 ID 匹配")
 			assert.NotContains(t, msg["body"], "private")
+			assert.NotContains(t, msg["body"], "test-credential")
 			if sends == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return

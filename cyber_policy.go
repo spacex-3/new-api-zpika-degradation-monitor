@@ -27,17 +27,19 @@ type policyEvent struct {
 }
 
 type policyCandidate struct {
-	ID         int64  `json:"id"`
-	UserID     int64  `json:"user_id"`
-	Username   string `json:"username"`
-	Channel    int64  `json:"channel"`
-	Type       int    `json:"type"`
-	CreatedAt  int64  `json:"created_at"`
-	Model      string `json:"model_name"`
-	Stream     bool   `json:"is_stream"`
-	UpstreamID string `json:"upstream_request_id"`
+	ID          int64  `json:"id"`
+	UserID      int64  `json:"user_id"`
+	Username    string `json:"username"`
+	Channel     int64  `json:"channel"`
+	ChannelName string `json:"channel_name"`
+	Type        int    `json:"type"`
+	CreatedAt   int64  `json:"created_at"`
+	Model       string `json:"model_name"`
+	Stream      bool   `json:"is_stream"`
+	UpstreamID  string `json:"upstream_request_id"`
 }
 
+var policyChannelName = regexp.MustCompile(`^[\p{L}\p{N}._+ -]{1,64}$`)
 var policyLabel = regexp.MustCompile(`^[\p{L}\p{N}._+@-]{1,48}$`)
 
 func (c *remediationClient) policyCustomer(ctx context.Context, e policyEvent, channel int64) string {
@@ -88,11 +90,22 @@ func (c *remediationClient) policyCustomer(ctx context.Context, e policyEvent, c
 		return "客户未匹配"
 	}
 	hit := candidates[0]
-	name := ""
-	if policyLabel.MatchString(hit.Username) && !strings.Contains(hit.Username, "@") && !strings.Contains(hit.Username, c.config.NewToken) {
-		name = " " + hit.Username
+	// This text goes only to the administrator's Bark destination. NewAPI
+	// usernames may be email addresses, including aliases with a plus sign.
+	customer := fmt.Sprintf("#%d", hit.UserID)
+	if policyLabel.MatchString(hit.Username) && !strings.Contains(hit.Username, c.config.NewToken) {
+		customer = fmt.Sprintf("%s（#%d）", hit.Username, hit.UserID)
 	}
-	return fmt.Sprintf("客户 #%d%s（%s，日志 #%d）", hit.UserID, name, method, hit.ID)
+	lines := []string{"客户：" + customer}
+	if hit.Channel > 0 {
+		route := fmt.Sprintf("渠道：#%d", hit.Channel)
+		if policyChannelName.MatchString(hit.ChannelName) && !strings.Contains(hit.ChannelName, c.config.NewToken) {
+			route += " " + hit.ChannelName
+		}
+		lines = append(lines, route)
+	}
+	lines = append(lines, fmt.Sprintf("日志：#%d · %s", hit.ID, method))
+	return strings.Join(lines, "\n")
 }
 
 func (p *AccountProber) pollCyberPolicy(ctx context.Context, c *remediationClient, groups []subGroup, w WatchdogConfig, now time.Time) error {
@@ -170,7 +183,7 @@ func (p *AccountProber) pollCyberPolicy(ctx context.Context, c *remediationClien
 
 func (p *AccountProber) sendPolicyAlerts(ctx context.Context, lines []string, sent map[int64]time.Time) error {
 	title := fmt.Sprintf("cyber_policy 拦截 · %d 次", len(lines))
-	if err := p.runner.notifyContext(ctx, title, strings.Join(lines, "\n")); err != nil {
+	if err := p.runner.notifyContext(ctx, title, strings.Join(lines, "\n\n")); err != nil {
 		return errors.New("cyber_policy 通知发送失败，窗口内下轮重试")
 	}
 	if p.store.write("cyber-policy", sent) != nil {

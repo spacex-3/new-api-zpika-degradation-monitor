@@ -149,7 +149,7 @@ Each new Candy migration/restoration/Free move and Pelican migration has a separ
 
 ### Overload isolation and low-availability watchdog
 
-Enabling overload polling also checks OpenAI request errors across groups for Sub2API's explicit `cyber_policy` classification. The request-error query includes excluded events and HTTP 200 streaming blocks. This alert uses the existing administrator Bark destination and does not run model tests or change group membership.
+Enabling overload polling also checks OpenAI request errors across groups for Sub2API's explicit `cyber_policy` classification. The request-error query includes excluded events and HTTP 200 streaming blocks. This alert uses the existing administrator Bark destination and does not run model tests or change group membership. A unique match includes the NewAPI username (including email-style usernames), customer ID, channel, log ID and matching method. The public page receives none of these fields.
 
 The monitor allows five seconds for logs to settle and looks up NewAPI usage and error logs within two seconds of each block. A unique upstream request ID match takes priority. When the upstream ID is missing, only a unique channel, model and streaming-mode match on the known team routes is reported as a time-based estimate. Unmatched or ambiguous events still trigger an alert without customer details. The encrypted delivery journal stores Sub2API log IDs and timestamps. Failed Bark deliveries retry while the event remains in the rolling window.
 
